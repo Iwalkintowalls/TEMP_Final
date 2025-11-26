@@ -1,0 +1,76 @@
+---
+title: "TempBayesianAnalysisGrowthRate"
+author: "Sarif Morningstar"
+date: "2025-05-27"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1. Libraries
+```{r load-libraries, echo=FALSE}
+library(ggplot2)
+library(dplyr)
+library(viridis)
+library(tidyr)
+library(car)
+library(multcompView)
+library(agricolae)
+library(ggsignif)
+library(report)
+library(multcomp)
+library(growthcurver)
+library(gridExtra)
+library(lme4)
+library(emmeans)
+library(PLS205)
+library(nlme)
+library(viridisLite)
+library(simr)
+library(bayesplot)
+library(brms)
+library(bayestestR)
+library(ggforce)
+```
+
+# 2. Data Import & Preparation
+```{r import-data}
+raw <- read.csv("Rosalynn Tidy data.csv")
+names(raw)[1] <- "Temperature"
+str(raw)
+```
+
+# Clean Data
+```{r clean-data}
+raw$Temperature <- as.factor(raw$Temperature)
+raw$Species <- as.factor(raw$Species)
+raw$strain_ID <- as.factor(raw$strain_ID)
+raw$Week <- as.factor(raw$Week)
+raw$Plate <- as.factor(raw$Plate)
+raw$Growth <- as.numeric(raw$Growth)
+```
+Calculate growth rate
+```{r calculate-growth-rate}
+# Calculate growth rate for each strain and plate within temperature treatment
+df_growth_rate <- raw %>%
+  group_by(strain_ID, Temperature, Plate) %>%
+  arrange(strain_ID, Temperature, Plate, as.numeric(as.character(Week))) %>%
+  mutate(
+    Previous_Week = lag(as.numeric(as.character(Week))),
+    Previous_Growth = lag(Growth),
+    Growth_Rate = ifelse(is.na(Previous_Week) | is.na(Previous_Growth), NA, 
+                         (Growth - Previous_Growth) / (as.numeric(as.character(Week)) - Previous_Week))
+  ) %>%
+  ungroup() %>%
+  mutate(Growth_Rate = ifelse(is.na(Growth_Rate), 0, Growth_Rate))
+
+# Use dplyr::select to subset only the relevant factors and growth rate
+df_growth_clean <- df_growth_rate %>%
+  dplyr::select(Temperature, Species, strain_ID, Week, Plate, Growth_Rate)
+
+#Not enough data at week 6
+df_growth_clean <- df_growth_clean %>% filter(Week != 6)
+hist(df_growth_clean$Growth_Rate)
+```

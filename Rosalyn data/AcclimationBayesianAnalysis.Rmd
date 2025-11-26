@@ -1,0 +1,334 @@
+---
+title: "Acclimation"
+author: "Sarif Morningstar"
+date: "2025-06-02"
+output: html_document
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1. Libraries
+```{r load-libraries, echo=FALSE}
+library(ggplot2)
+library(dplyr)
+library(viridis)
+library(tidyr)
+library(car)
+library(multcompView)
+library(agricolae)
+library(ggsignif)
+library(report)
+library(multcomp)
+library(growthcurver)
+library(gridExtra)
+library(lme4)
+library(emmeans)
+library(PLS205)
+library(nlme)
+library(viridisLite)
+library(simr)
+library(bayesplot)
+library(brms)
+library(bayestestR)
+library(ggforce)
+```
+
+# 2. Data Import & Preparation
+```{r import-data}
+acclim_raw <- read.csv("acclimation data.csv")
+#names(raw)[1] <- "Temperature"
+str(acclim_raw)
+# Ensure Days is numeric
+acclim_raw <- acclim_raw %>%
+  mutate(Days = as.numeric(as.character(Days)))
+
+# Shift Days by +10
+acclim_raw_shifted <- acclim_raw %>%
+  mutate(Days = Days + 10)
+
+# Create true Day 0 row for each plate
+day0_rows <- acclim_raw_shifted %>%
+  filter(Days == 10) %>%  # Pull base info for duplication
+  mutate(
+    Days = 0,
+    colony_area_cm2 = 0
+  )
+
+# Combine and sort
+acclim_raw <- bind_rows(acclim_raw_shifted, day0_rows) %>%
+  mutate(Days = factor(Days, levels = c(0, 10, 20, 30, 40))) %>%
+  arrange(strain_sp, strain_ID, plate_no, Days)
+```
+# Reformat `acclim_raw` by converting variables to appropriate types.  
+# Drop the `week` column and convert `Days` to a factor for categorical time analysis.
+
+```{r}
+library(dplyr)
+library(tidyr)
+
+acclim_clean <- acclim_raw %>% 
+  mutate(
+    temp_init_C      = as.factor(temp_init_C),
+    temp_final_C     = as.factor(temp_final_C),
+    strain_sp        = factor(strain_sp),
+    Days             = factor(Days, levels = sort(unique(Days))),
+    plate_no         = factor(plate_no),
+    colony_area_cm2  = as.numeric(colony_area_cm2),
+    strain_ID        = factor(strain_ID)
+  ) %>% 
+  dplyr::select(-week)  # Remove the 'week' column
+
+# Check the structure of the cleaned dataset
+glimpse(acclim_clean)
+```
+
+# Visualize growth over time comparing acclimated vs. non-acclimated fungi.  
+# Colonies are grouped by assay temperature (`temp_final_C`) and colored by acclimation (`temp_init_C`).  
+# Facet by species to assess treatment effects across strains.
+
+# Boxplot of colony area by acclimation temperature (`temp_init_C`) across time (`Days`).  
+# Facet by species and assay temperature to assess acclimation effects.
+
+# Create a quick visual comparison of colony growth between acclimated and non-acclimated fungi.
+# Acclimated = temp_init_C ≠ temp_final_C; Non-acclimated = temp_init_C == temp_final_C.
+# Each point is a replicate plate; plots are faceted by strain and time.
+
+```{r}
+library(ggplot2)
+
+# Add acclimation status as a new variable
+acclim_plotdata <- acclim_clean %>%
+  mutate(acclimated = ifelse(temp_init_C == temp_final_C, "Non-acclimated", "Acclimated"))
+
+# Plot colony area vs Days
+ggplot(acclim_plotdata, aes(x = Days, y = colony_area_cm2, color = acclimated)) +
+  geom_point(position = position_jitter(width = 0.2, height = 0), alpha = 0.6) +
+  stat_summary(fun = mean, geom = "line", aes(group = acclimated), size = 1) +
+  labs(
+    title = "Colony Growth: Acclimated vs Non-Acclimated Fungi",
+    x = "Days",
+    y = "Colony Area (cm²)",
+    color = "Condition"
+  ) +
+  facet_wrap(~ strain_sp) +
+  theme_minimal()
+```
+# Compare acclimated vs non-acclimated fungi at each final temperature (25°C and 15°C).
+# Label groups explicitly as "Acclimated" or "Non-acclimated" for clarity in legends.
+
+# Compare acclimated vs non-acclimated fungi by final temperature.
+# Color = Condition (Acclimated vs Non-acclimated), Shape = Strain.
+
+```{r}
+library(ggplot2)
+library(dplyr)
+
+# Add labels for group and condition
+acclim_plotdata <- acclim_clean %>%
+  mutate(
+    acclim_group = paste0(temp_init_C, "→", temp_final_C),
+    Condition = case_when(
+      acclim_group %in% c("15→25", "25→15") ~ "Non-acclimated",
+      acclim_group %in% c("25→25", "15→15") ~ "Acclimated"
+    )
+  )
+
+# Subsets
+group_25 <- filter(acclim_plotdata, acclim_group %in% c("15→25", "25→25"))
+group_15 <- filter(acclim_plotdata, acclim_group %in% c("25→15", "15→15"))
+
+# Shared y-axis
+y_range <- range(acclim_plotdata$colony_area_cm2, na.rm = TRUE)
+
+# Plot for final temp = 25
+p25 <- ggplot(group_25, aes(x = Days, y = colony_area_cm2)) +
+  geom_point(aes(color = Condition, shape = strain_ID), position = position_jitter(width = 0.2), alpha = 0.6) +
+  stat_summary(aes(group = interaction(Condition, strain_ID)), fun = mean, geom = "line", size = 1) +
+  facet_wrap(~ strain_sp,nrow=1, scales = "fixed") +
+  ylim(y_range) +
+  labs(title = "Final Temperature 25°C:  Non-acclimated(15→25) vs Acclimated (25→25)",
+       x = "Days", y = "Colony Area (cm²)", color = "Condition", shape = "Strain") +
+  theme_minimal()
+
+# Plot for final temp = 15
+p15 <- ggplot(group_15, aes(x = Days, y = colony_area_cm2)) +
+  geom_point(aes(color = Condition, shape = strain_ID), position = position_jitter(width = 0.2), alpha = 0.6) +
+  stat_summary(aes(group = interaction(Condition, strain_ID)), fun = mean, geom = "line", size = 1) +
+  facet_wrap(~ strain_sp, nrow= 1, scales = "fixed") +
+  ylim(y_range) +
+  labs(title = "15°C Growth: Acclimated vs Non-acclimated",
+       x = "Days", y = "Colony Area (cm²)", color = "Condition", shape = "Strain") +
+  theme_minimal()
+
+# Display both plots
+p25
+p15
+```
+# 4. ANOVA Assumption Checks for Final Growth vs Acclimation  
+# Check if `colony_area_cm2 ~ Condition` meets ANOVA assumptions at final day (Day 50)
+
+## 4.1 Visual Diagnostics  
+Loop through each Species × Final Temperature and plot diagnostic visuals
+
+```{r visual-diagnostics-acclim}
+library(dplyr)
+library(PLS205)
+
+# Subset to final timepoint
+final_day <- acclim_plotdata %>%
+  filter(Days == 40)
+
+# Unique species × final temp combinations
+species_temp_combos <- final_day %>%
+  dplyr::select(strain_sp, temp_final_C) %>%
+  distinct()
+
+# Loop and plot diagnostics
+for (i in 1:nrow(species_temp_combos)) {
+  sp <- species_temp_combos$strain_sp[i]
+  temp <- species_temp_combos$temp_final_C[i]
+  
+  cat("\n\n### Species:", sp, "| Final Temperature:", temp, "\n")
+  
+  subset_data <- final_day %>%
+    filter(strain_sp == sp, temp_final_C == temp)
+  
+  model <- lm(colony_area_cm2 ~ Condition, data = subset_data)
+  pls205_diagnostics(model)
+}
+```
+
+## 4.2 Statistical Assumption Tests  
+Check normality (Shapiro-Wilk) and homogeneity of variance (Levene’s test)
+
+```{r assumption-tests-acclim}
+library(car)
+
+# Initialize results table
+results <- data.frame(
+  Species = character(),
+  Final_Temp = numeric(),
+  Shapiro_p = numeric(),
+  Levene_p = numeric(),
+  Pass = character(),
+  stringsAsFactors = FALSE
+)
+
+# Loop over each species × temperature
+for (i in 1:nrow(species_temp_combos)) {
+  sp <- species_temp_combos$strain_sp[i]
+  temp <- species_temp_combos$temp_final_C[i]
+  
+  subset_data <- final_day %>%
+    filter(strain_sp == sp, temp_final_C == temp)
+  
+  model <- lm(colony_area_cm2 ~ Condition, data = subset_data)
+  
+  # Shapiro-Wilk on residuals
+  shapiro_p <- tryCatch(shapiro.test(resid(model))$p.value, error = function(e) NA)
+  
+  # Levene's test on condition groups
+  levene_p <- tryCatch(leveneTest(colony_area_cm2 ~ Condition, data = subset_data)[1, "Pr(>F)"], error = function(e) NA)
+  
+  pass_flag <- ifelse(!is.na(shapiro_p) & !is.na(levene_p) & shapiro_p > 0.05 & levene_p > 0.05, "*", "")
+  
+  results <- rbind(results, data.frame(
+    Species = sp,
+    Final_Temp = temp,
+    Shapiro_p = round(shapiro_p, 4),
+    Levene_p = round(levene_p, 4),
+    Pass = pass_flag
+  ))
+}
+
+# Output results table
+results
+```
+##Bayesian Model 
+```{r}
+
+# Fit the full Bayesian model
+acclim_model <- brm(
+  formula = colony_area_cm2 ~ temp_final_C* Condition *strain_sp,
+  data = final_day,
+  family = student(),
+  prior = c(
+    prior(normal(0, 1), class = Intercept),
+    prior(normal(0, 1), class = b),
+    prior(exponential(1), class = sigma),
+    prior(gamma(2, 0.1), class = nu)
+  ),
+  chains = 8,
+  iter = 4000,
+  warmup = 2000,
+  control = list(adapt_delta = 0.99),
+  cores = 8,
+  seed = 123
+)
+
+
+```
+```{r}
+acclim_model
+waic(acclim_model)
+```
+
+```{r emmeans_contrast, message=FALSE, warning=FALSE}
+# Load required packages
+library(brms)
+library(emmeans)
+
+# Get estimated marginal means by Condition within each species × temperature
+emm <- emmeans(acclim_model, ~ Condition | strain_sp * temp_final_C)
+
+# Compute contrasts: NonMacclimated - Macclimated
+contrast_results <- contrast(emm, method = "revpairwise", by = c("strain_sp", "temp_final_C"))
+
+# Summarize contrasts with 95% credible intervals on the response scale
+summary(contrast_results, infer = c(TRUE, TRUE), type = "response")
+```
+#strain model
+```{r}
+acclim_model_strain <- brm(
+  formula = colony_area_cm2 ~ temp_final_C* Condition *strain_ID,
+  data = final_day,
+  family = student(),
+  prior = c(
+    prior(normal(0, 1), class = Intercept),
+    prior(normal(0, 1), class = b),
+    prior(exponential(1), class = sigma),
+    prior(gamma(2, 0.1), class = nu)
+  ),
+  chains = 8,
+  iter = 4000,
+  warmup = 2000,
+  control = list(adapt_delta = 0.99),
+  cores = 8,
+  seed = 123
+)
+
+
+```
+
+```{r}
+acclim_model_strain
+waic(acclim_model_strain)
+```
+
+```{r emmeans_strain_contrast, message=FALSE, warning=FALSE}
+# Load required packages
+library(brms)
+library(emmeans)
+
+# Get estimated marginal means by Condition within each strain_ID × temp_final_C
+emm_strain <- emmeans(acclim_model_strain, ~ Condition | strain_ID * temp_final_C)
+
+# Contrast NonMacclimated - Acclimated within each strain × temperature combo
+contrast_strain <- contrast(emm_strain, method = "revpairwise", by = c("strain_ID", "temp_final_C"))
+
+# Summarize with 95% credible intervals on the response scale
+summary(contrast_strain, infer = c(TRUE, TRUE), type = "response")
+```

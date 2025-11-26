@@ -1,0 +1,593 @@
+---
+title: "Intraspecific"
+author: "Sarif Morningstar"
+date: "2025-05-28"
+output: html_document
+---
+
+---
+title: "TempBayesianAnalysisGrowthRate"
+author: "Sarif Morningstar"
+date: "2025-05-27"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1. Libraries
+```{r load-libraries, echo=FALSE}
+library(ggplot2)
+library(dplyr)
+library(viridis)
+library(tidyr)
+library(car)
+library(multcompView)
+library(agricolae)
+library(ggsignif)
+library(report)
+library(multcomp)
+library(growthcurver)
+library(gridExtra)
+library(lme4)
+library(emmeans)
+library(PLS205)
+library(nlme)
+library(viridisLite)
+library(simr)
+library(bayesplot)
+library(brms)
+library(bayestestR)
+library(ggforce)
+```
+
+# 2. Data Import & Preparation
+```{r import-data}
+raw <- read.csv("Rosalynn Tidy data.csv")
+names(raw)[1] <- "Temperature"
+str(raw)
+```
+# Clean Data
+```{r clean-data}
+raw$Temperature <- as.factor(raw$Temperature)
+raw$Species <- as.factor(raw$Species)
+raw$strain_ID <- as.factor(raw$strain_ID)
+raw$Week <- as.factor(raw$Week)
+raw$Plate <- as.factor(raw$Plate)
+raw$Growth <- as.numeric(raw$Growth)
+```
+
+```{r}
+
+# Custom temperature color palette
+temp_colors <- c("15" = "#91bfdb", "20" = "#fdae61", "25" = "#d7191c")
+
+ggplot(raw, aes(x = as.numeric(Week), y = Growth, group = Temperature, color = Temperature)) +
+  geom_point(shape = 21, fill = "black", size = 1) +
+  stat_summary(fun = mean, geom = "line", aes(group = Temperature), size = 1) +
+  facet_wrap(~ strain_ID, nrow = 2, scales = "fixed") +
+  scale_color_manual(values = temp_colors, name = "Temperature (°C)") +
+  labs(
+    title = "Strain-Specific Growth Rates Across Weeks and Temperatures",
+    y = "Estimated Growth Rate (mm²/week)",
+    x = "Time (Week)"
+  ) +
+  scale_x_continuous(
+    breaks = 1:5,
+    labels = c("1", "2", "3", "4", "5"),
+    expand = expansion(mult = c(0.05, 0.05))
+  ) +
+  scale_y_continuous(limits = c(-0.2, NA)) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    panel.grid = element_blank(),
+    panel.grid.major.y = element_line(color = "gray80"),
+    panel.grid.major.x = element_line(linetype = c(3,3), linewidth = 0.3,color = "gray80"),
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "gray85", color = NA),
+    strip.text = element_text(face = "italic", size = 10),
+    axis.text.x = element_text(size = 6, margin = margin(t = 4)),
+    axis.ticks.x = element_blank(),
+    panel.spacing = unit(1, "lines")
+  )
+```
+
+
+Calculate growth rate
+```{r calculate-growth-rate}
+library(stringr)
+# Calculate growth rate for each strain and plate within temperature treatment
+df_growth_rate <- raw %>%
+  group_by(strain_ID, Temperature, Plate) %>%
+  arrange(strain_ID, Temperature, Plate, as.numeric(as.character(Week))) %>%
+  mutate(
+    Previous_Week = lag(as.numeric(as.character(Week))),
+    Previous_Growth = lag(Growth),
+    Growth_Rate = ifelse(is.na(Previous_Week) | is.na(Previous_Growth), NA, 
+                         (Growth - Previous_Growth) / (as.numeric(as.character(Week)) - Previous_Week))
+  ) %>%
+  ungroup() %>%
+  mutate(Growth_Rate = ifelse(is.na(Growth_Rate), 0, Growth_Rate))
+
+# Use dplyr::select to subset only the relevant factors and growth rate
+df_growth_clean <- df_growth_rate %>%
+  dplyr::select(Temperature, Species, strain_ID, Week, Plate, Growth_Rate)
+
+#Not enough data at week 6
+df_growth_clean <- df_growth_clean %>% filter(Week != 6)
+df_growth_clean <-df_growth_clean %>%
+  filter(!strain_ID %in% c("CengeV1", "LacbV1"))
+
+
+
+df_growth_clean <- df_growth_clean %>%
+  mutate(strain_ID = case_when(
+    strain_ID == "SL04 " ~ "SL04",
+    strain_ID == "Suilla " ~ "Suilla",
+    TRUE ~ strain_ID  # keep all other values unchanged
+  ))
+
+
+df_growth_clean<- df_growth_clean %>%
+  mutate(strain_ID = stringr::str_replace_all(strain_ID, "SL04 ", "SL04")) %>%
+  mutate(strain_ID = stringr::str_replace_all(strain_ID, "Suilla ", "Suilla"))
+```
+
+```{r visual-diagnostics-strain-level}
+library(dplyr)
+library(PLS205)
+
+# Step 1: Identify species with multiple strains
+multi_strain_species <- df_growth_clean %>%
+  distinct(Species, strain_ID) %>%
+  group_by(Species) %>%
+  summarize(n_strains = n()) %>%
+  filter(n_strains > 1) %>%
+  pull(Species)
+
+# Step 2: Filter out Cenge and LacB by exact strain_IDs
+excluded_strains <- c("CengeV1", "LacbV1")
+
+# Step 3: Get all strain × temperature combos for included species
+strain_temp_combos <- df_growth_clean %>%
+  filter(Species %in% multi_strain_species, !strain_ID %in% excluded_strains) %>%
+  dplyr::select(Species, strain_ID, Temperature) %>%
+  distinct()
+
+# Step 4: Loop through and run diagnostics
+for (i in 1:nrow(strain_temp_combos)) {
+  strain <- strain_temp_combos$strain_ID[i]
+  temp <- strain_temp_combos$Temperature[i]
+  sp <- strain_temp_combos$Species[i]
+  
+  message("\n\n### Species: ", sp, " | Strain: ", strain, " | Temperature: ", temp)
+  
+  subset_data <- df_growth_clean %>%
+    filter(strain_ID == strain, Temperature == temp)
+  
+  # Check if there is enough variation in Growth_Rate
+  gr <- subset_data$Growth_Rate
+  if (length(gr[!is.na(gr)]) < 2 || length(unique(gr[!is.na(gr)])) < 2) {
+    message("Skipping: insufficient variation in Growth_Rate.")
+    next
+  }
+  
+  model <- lm(Growth_Rate ~ Week, data = subset_data)
+  try(pls205_diagnostics(model), silent = TRUE)
+}
+```
+
+
+```{r assumption-tests-strain-level}
+library(dplyr)
+library(car)
+
+# Step 1: Identify species with multiple strains
+multi_strain_species <- df_growth_clean %>%
+  distinct(Species, strain_ID) %>%
+  group_by(Species) %>%
+  summarize(n_strains = n()) %>%
+  filter(n_strains > 1) %>%
+  pull(Species)
+
+
+# Step 3: Generate strain × temperature combos
+strain_temp_combos <- df_growth_clean %>%
+  filter(Species %in% multi_strain_species, !strain_ID %in% excluded_strains) %>%
+  select(Species, strain_ID, Temperature) %>%
+  distinct()
+
+# Step 4: Initialize results table
+results <- data.frame(
+  Species = character(),
+  Strain = character(),
+  Temperature = character(),
+  Shapiro_p = numeric(),
+  Levene_p = numeric(),
+  Pass = character(),
+  stringsAsFactors = FALSE
+)
+
+# Step 5: Loop through combos and compute tests
+for (i in 1:nrow(strain_temp_combos)) {
+  sp <- strain_temp_combos$Species[i]
+  strain <- strain_temp_combos$strain_ID[i]
+  temp <- strain_temp_combos$Temperature[i]
+  
+  subset_data <- df_growth_clean %>%
+    filter(strain_ID == strain, Temperature == temp)
+  
+  # Fit the model only if data is valid
+  gr <- subset_data$Growth_Rate
+  if (length(gr[!is.na(gr)]) < 3 || length(unique(gr[!is.na(gr)])) < 2) {
+    results <- rbind(results, data.frame(
+      Species = sp,
+      Strain = strain,
+      Temperature = temp,
+      Shapiro_p = NA,
+      Levene_p = NA,
+      Pass = "Insufficient data"
+    ))
+    next
+  }
+  
+  model <- lm(Growth_Rate ~ Week, data = subset_data)
+  
+  shapiro_p <- tryCatch(shapiro.test(resid(model))$p.value, error = function(e) NA)
+  levene_p <- tryCatch(leveneTest(Growth_Rate ~ Week, data = subset_data)[1, "Pr(>F)"], error = function(e) NA)
+  
+  pass_flag <- ifelse(!is.na(shapiro_p) & !is.na(levene_p) & shapiro_p > 0.05 & levene_p > 0.05, "*", "")
+  
+  results <- rbind(results, data.frame(
+    Species = sp,
+    Strain = strain,
+    Temperature = temp,
+    Shapiro_p = round(shapiro_p, 4),
+    Levene_p = round(levene_p, 4),
+    Pass = pass_flag
+  ))
+}
+
+# Display results
+results
+```
+
+```{r bayesian-strain-comparison, warning=FALSE, message=FALSE}
+library(dplyr)
+library(brms)
+
+df_growth_clean$Week <- as.factor(df_growth_clean$Week)
+df_growth_clean$Species <- as.factor(df_growth_clean$Species)
+df_growth_clean$Temperature <- as.factor(df_growth_clean$Temperature)
+df_growth_clean$strain_ID <- as.factor(df_growth_clean$strain_ID)
+
+intra_model_full <- brm(
+  formula = Growth_Rate ~ Week * strain_ID * Temperature,
+  data = df_growth_clean,
+  family = student(),
+  prior = c(
+    prior(normal(0, 1), class = Intercept),
+    prior(normal(0, 1), class = b),
+    prior(exponential(1), class = sigma),
+    prior(gamma(2, 0.1), class = nu)
+  ),
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  control = list(adapt_delta = 0.99),
+  cores = 8,
+  seed = 123
+)
+
+```
+
+###model summary
+```{r}
+intra_model_full
+pp_check(intra_model_full)
+
+posterior_summary(intra_model_full, variable = "nu")
+waic_intra <-waic(intra_model_full)
+loo_intra <-loo(intra_model_full, 
+            moment_match = TRUE,
+            reloo = TRUE,
+            cores = 8)
+loo_intra
+```
+```{r emmeans-plot-intra, message=FALSE, warning=FALSE}
+library(ggplot2)
+library(dplyr)
+library(emmeans)
+
+# Compute marginal means by Week × Temperature × Strain
+emm_week <- emmeans(intra_model_full, ~ Week | strain_ID * Temperature)
+
+# Custom temperature color palette
+temp_colors <- c("15" = "#91bfdb", "20" = "#fdae61", "25" = "#d7191c")
+
+# Convert to data frame and ensure Week is numeric
+emm_df <- as.data.frame(emm_week)
+emm_df$Week <- as.numeric(as.character(emm_df$Week))
+# Remove Cenge and LacB strains
+emm_df <- emm_df %>%
+  filter(!strain_ID %in% c("CengeV1", "LacbV1"))
+# Plot EMMs with 95% HPD intervals
+ggplot(emm_df, aes(x = Week, y = emmean, group = Temperature, color = Temperature)) +
+  geom_point(shape = 21, fill = "black", size = 1) +
+  geom_line() +
+  geom_segment(
+    data = data.frame(x = 2, xend = 2, y = -0.15, yend = 5),
+    inherit.aes = FALSE,
+    aes(x = x, xend = xend, y = y, yend = yend),
+    color = "white",
+    linewidth = 0.5
+  ) +
+  geom_errorbar(aes(ymin = lower.HPD, ymax = upper.HPD), width = 0.2) +
+  facet_wrap(~ strain_ID, nrow = 2, scales = "free_y") +
+  scale_color_manual(values = temp_colors, name = "Temperature (°C)") +
+  labs(
+    title = "Strain-Specific Growth Rates Across Weeks and Temperatures",
+    y = "Estimated Growth Rate (mm²/week)",
+    x = "Time (Week)"
+  ) +
+  scale_x_continuous(
+    breaks = 1:5,
+    labels = c("1", "2", "3", "4", "5"),
+    expand = expansion(mult = c(0.05, 0.05))
+  ) +
+  scale_y_continuous(limits = c(-0.2, NA)) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    panel.grid = element_blank(),
+    panel.grid.major.y = element_line(color = "gray80"),
+    panel.grid.major.x = element_line(linetype = c(3,3), linewidth = 0.3,color = "gray80"),
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "gray85", color = NA),
+    strip.text = element_text(face = "italic", size = 10),
+    axis.text.x = element_text(size = 6, margin = margin(t = 4)),
+    axis.ticks.x = element_blank(),
+    panel.spacing = unit(1, "lines")
+  )
+```
+```{r emmeans-strain-lineplot-updated, message=FALSE, warning=FALSE}
+library(ggplot2)
+library(emmeans)
+library(dplyr)
+
+# Get EMMs for strain_ID × Week × Temperature
+emm <- emmeans(intra_model_full, ~ Week | strain_ID * Temperature)
+
+# Convert to dataframe
+emm_df <- as.data.frame(emm)
+emm_df$Week <- as.numeric(as.character(emm_df$Week))
+emm_df$strain_ID <- factor(emm_df$strain_ID, levels = sort(unique(emm_df$strain_ID)))
+
+# Remove Cenge and LacB strains
+emm_df <- emm_df %>%
+  filter(!strain_ID %in% c("CengeV1", "LacbV1"))
+
+# Manually assign species
+emm_df <- emm_df %>%
+  mutate(Species = case_when(
+    strain_ID %in% c("RP05", "RP06", "RP07") ~ "R. evadens",
+    strain_ID %in% c("RZ04", "RZ13", "RZ18") ~ "R. idahoensis",
+    strain_ID %in% c("SL04", "SL08", "SL10", "Suilla") ~ "S. lakei",
+    TRUE ~ "Other"
+  ))
+
+emm_df$Temperature <- factor(
+  emm_df$Temperature,
+  levels = c(15, 20, 25),
+  labels = c("15°C", "20°C", "25°C")
+)
+
+# Define strain-specific color palette
+strain_colors <- c(
+  "RP05" = "#000000", "RP07" = "#ff4559", "RP06" = "#9d4466",
+  "RZ04" = "#a01b9a", "RZ13" = "#d052a3", "RZ18" = "#f07ca3",
+  "SL04" = "#ff414f", "SL08" = "#df7f5a", "SL10" = "#ffce33", "Suilla" = "#ddcc00")
+
+# Plot
+ggplot(emm_df, aes(x = as.numeric(Week), y = emmean, color = strain_ID, group = strain_ID)) +
+  # Add custom lines manually
+  geom_hline(yintercept = 0, color = "gray80", linewidth = 0.6, linetype = "solid") +
+  geom_hline(yintercept = 5, color = "gray80", linewidth = 0.6, linetype = "solid") +
+  geom_hline(yintercept = seq(1, 4, by = 1), color = "gray90", linewidth = 0.3, linetype = "solid")+
+  geom_line(linewidth = .5, alpha = 0.5) +
+  geom_point(aes(fill = after_scale(color)),size = 0.6, shape = 21, stroke = 0.8, alpha = 0.5) +
+  geom_errorbar(aes(ymin = lower.HPD, ymax = upper.HPD), width = 1,
+                position = position_dodge(width = 0.65),
+                stroke = 1) +
+  facet_grid(Temperature ~ Species, space = "free") +
+  scale_color_manual(values = strain_colors, name = "Strain ID") +
+  labs(
+    title = "Average Growth Rate of Strains per Week per Species",
+    x = "Week",
+    y = "Growth Rate (mm²/week)"
+  )+
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_line(linetype = c(3,3), linewidth = 0.3,color = "gray80"),
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "gray85", color = NA),
+    strip.text = element_text(face = "italic", size = 10),
+    axis.text.x = element_text(size = 6, margin = margin(t = 4)),
+    axis.text.y = element_text(size = 6, margin = margin(t = 4)),
+    axis.ticks.x = element_blank(),
+    panel.spacing = unit(0.5, "lines"),
+  )
+```
+
+#strain comparison contrast
+
+```{r strain-contrast-by-species-pairs, message=FALSE, warning=FALSE}
+library(emmeans)
+library(dplyr)
+
+# Step 1: Compute pairwise contrasts at each Week × Temperature
+strain_contrasts <- emmeans(intra_model_full, ~ strain_ID | Week * Temperature) %>%
+  contrast(method = "pairwise") %>%
+  summary(infer = c(TRUE, TRUE)) %>%
+  as.data.frame()
+
+# Step 2: Extract strain IDs
+strain_contrasts <- strain_contrasts %>%
+  mutate(
+    strain_A = sub(" -.*", "", contrast),
+    strain_B = sub(".*- ", "", contrast)
+  )
+strain_contrasts$Species_Compare <- strain_contrasts$Species_Compare
+# Step 3: Map strain to species
+infer_species <- function(strain) {
+  case_when(
+    strain %in% c("RP05", "RP06", "RP07") ~ "Rhizopogon evadens",
+    strain %in% c("RZ04", "RZ13", "RZ18") ~ "Rhizopogon idahoensis",
+    strain %in% c("SL04", "SL08", "SL10", "Suilla") ~ "Suillus lakei",
+    TRUE ~ NA_character_
+  )
+}
+
+strain_contrasts <- strain_contrasts %>%
+  mutate(
+    Species_A = infer_species(strain_A),
+    Species_B = infer_species(strain_B),
+    Species_Compare = paste(Species_A, "vs", Species_B)
+  )
+
+# Step 4: Filter to same-species comparisons only
+strain_contrasts_filtered <- strain_contrasts %>%
+  filter(Species_A == Species_B & !is.na(Species_A)) %>%
+  mutate(Credible_Diff = ifelse(lower.HPD > 0 | upper.HPD < 0, "Yes", "No"))
+
+strain_contrasts_filtered <- strain_contrasts_filtered %>%
+  mutate(
+    Species = infer_species(strain_A),
+  )
+
+# Step 5: Final table
+strain_diff_table <- strain_contrasts_filtered %>%
+  dplyr::select(Species, Temperature, Week, contrast, estimate, lower.HPD, upper.HPD, Credible_Diff)
+
+strain_diff_table
+simplified_intra_contrast_table <- strain_diff_table %>%
+  dplyr::select(Species, Temperature, Week, contrast, estimate, Credible_Diff)
+simplified_intra_contrast_table <- simplified_intra_contrast_table %>%
+  mutate(estimate = round(estimate, 2))
+
+simplified_intra_contrast_table
+```
+
+```{r count-credible-diff}
+library(dplyr)
+
+
+credible_diff_summary <- simplified_intra_contrast_table %>%
+  group_by(Species, Temperature, Week) %>%
+  summarize(
+    Num_Credible_Diff = sum(Credible_Diff == "Yes"),
+    .groups = "drop"
+  ) %>%
+  filter(Num_Credible_Diff > 0)
+
+credible_diff_summary
+```
+
+##signof table
+```{r}
+library(ggsignif)
+credible_diff_summary
+diff_strain_df <- tibble::tribble(
+  ~Species,                    ~Temperature, ~Week, ~y_position, ~label,
+
+  "Rhizopogon evadens",        15.0,            3,   2.0,       "**",   # 15 vs 20
+  "Rhizopogon evadens",        15.0,            4,   2.3,       "*",   # 15 vs 25
+  "Rhizopogon evadens",        15.0,            5,   2.3,       "***",   # 15 vs 25
+  
+  "Rhizopogon evadens",        20.0,            4,   2.3,       "***",   # 15 vs 25
+  "Rhizopogon evadens",        20.0,            5,   2.3,       "*",   # 15 vs 25
+  
+  "Rhizopogon evadens",        25.0,            4,   2.3,       "***",   # 15 vs 25
+
+  "Rhizopogon idahoensis",     15.0,            3,   04.0,      "***",  # 15 vs 25
+  "Rhizopogon idahoensis",     15.0,            4,   04.0,      "**",
+  "Rhizopogon idahoensis",     15.0,            5,   04.0,      "**",
+  
+  "Rhizopogon idahoensis",     20.0,            3,   03.6,      "***",  # 20 vs 25
+  "Rhizopogon idahoensis",     20.0,            5,   03.6,      "***",
+  
+  "Rhizopogon idahoensis",     25.0,            3,   03.6,      "**",
+  "Rhizopogon idahoensis",     25.0,            4,   03.6,      "**",
+  "Rhizopogon idahoensis",     25.0,            5,   03.6,      "***",
+  
+  
+  
+  "Suillus lakei",             15.0,            3,   4.95,       "****",  # 15 vs 20
+  "Suillus lakei",             15.0,            4,   3.3,       "******",  # 15 vs 25
+  "Suillus lakei",             15.0,            5,   3.1,       "****",   # 20 vs 25
+  
+  "Suillus lakei",             20.0,            3,   3.1,       "******",   # 20 vs 25
+  "Suillus lakei",             20.0,            4,   3.1,       "*****",
+  "Suillus lakei",             20.0,            5,   2.1,       "*****",
+  
+  "Suillus lakei",             25.0,            3,   1.1,       "******",
+  "Suillus lakei",             20.0,            4,   3.1,       "*****",
+  "Suillus lakei",             20.0,            5,   2,       "*****"
+)
+
+diff_strain_df$Temperature <- factor(
+  diff_strain_df$Temperature,
+  levels = c(15, 20, 25),
+  labels = c("15°C", "20°C", "25°C")
+)
+
+emm_df <- emm_df %>%
+  mutate(Species = case_when(
+    strain_ID %in% c("RP05", "RP06", "RP07") ~ "Rhizopogon evadens",
+    strain_ID %in% c("RZ04", "RZ13", "RZ18") ~ "Rhizopogon idahoensis",
+    strain_ID %in% c("SL04", "SL08", "SL10", "Suilla") ~ "Suillus lakei",
+    TRUE ~ "Other"
+  ))
+
+ggplot(emm_df, aes(x = as.numeric(Week), y = emmean, color = strain_ID, group = strain_ID)) +
+  # Add custom lines manually
+  geom_hline(yintercept = 0, color = "gray80", linewidth = 0.6, linetype = "solid") +
+  geom_hline(yintercept = 5, color = "gray80", linewidth = 0.6, linetype = "solid") +
+  geom_hline(yintercept = seq(1, 4, by = 1), color = "gray90", linewidth = 0.3, linetype = "solid")+
+  geom_line(linewidth = .5, alpha = 0.5) +
+  geom_point(aes(fill = after_scale(color)),size = 0.6, shape = 21, stroke = 0.8, alpha = 0.5) +
+  geom_errorbar(aes(ymin = lower.HPD, ymax = upper.HPD), width = .7, linewidth = 0.1,
+                position = position_dodge(width = 0.75)
+                ) +
+  geom_text(
+    data = diff_strain_df,
+    aes(x = Week, label = label, y= y_position),
+    inherit.aes = FALSE,
+    textsize = 2
+  ) +
+  facet_grid(Temperature ~ Species, space = "free_y") +
+  scale_color_manual(values = strain_colors, name = "Strain ID") +
+  labs(
+    title = "Average Growth Rate of Strains per Week per Species",
+    x = "Week",
+    y = "Growth Rate (mm²/week)"
+  )+
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_line(linetype = c(3,3), linewidth = 0.3,color = "gray80"),
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "gray85", color = NA),
+    strip.text = element_text(face = "italic", size = 10),
+    axis.text.x = element_text(size = 6, margin = margin(t = 4)),
+    axis.text.y = element_text(size = 6, margin = margin(t = 4)),
+    axis.ticks.x = element_blank(),
+    panel.spacing = unit(0.5, "lines"),
+  )
+```
+

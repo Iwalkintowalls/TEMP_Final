@@ -1,0 +1,802 @@
+---
+title: "TempBayesianAnalysisGrowthRate"
+author: "Sarif Morningstar"
+date: "2025-05-27"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1. Libraries
+```{r load-libraries, echo=FALSE}
+library(ggplot2)
+library(dplyr)
+library(viridis)
+library(tidyr)
+library(car)
+library(multcompView)
+library(agricolae)
+library(ggsignif)
+library(report)
+library(multcomp)
+library(growthcurver)
+library(gridExtra)
+library(lme4)
+library(emmeans)
+library(PLS205)
+library(nlme)
+library(viridisLite)
+library(simr)
+library(bayesplot)
+library(brms)
+library(bayestestR)
+library(ggforce)
+```
+
+# 2. Data Import & Preparation
+```{r import-data}
+raw <- read.csv("Rosalynn Tidy data.csv")
+names(raw)[1] <- "Temperature"
+str(raw)
+```
+# Clean Data
+```{r clean-data}
+raw$Temperature <- as.factor(raw$Temperature)
+raw$Species <- as.factor(raw$Species)
+raw$strain_ID <- as.factor(raw$strain_ID)
+raw$Week <- as.factor(raw$Week)
+raw$Plate <- as.factor(raw$Plate)
+raw$Growth <- as.numeric(raw$Growth)
+```
+
+Calculate growth rate
+```{r calculate-growth-rate}
+# Calculate growth rate for each strain and plate within temperature treatment
+df_growth_rate <- raw %>%
+  group_by(strain_ID, Temperature, Plate) %>%
+  arrange(strain_ID, Temperature, Plate, as.numeric(as.character(Week))) %>%
+  mutate(
+    Previous_Week = lag(as.numeric(as.character(Week))),
+    Previous_Growth = lag(Growth),
+    Growth_Rate = ifelse(is.na(Previous_Week) | is.na(Previous_Growth), NA, 
+                         (Growth - Previous_Growth) / (as.numeric(as.character(Week)) - Previous_Week))
+  ) %>%
+  ungroup() %>%
+  mutate(Growth_Rate = ifelse(is.na(Growth_Rate), 0, Growth_Rate))
+
+# Use dplyr::select to subset only the relevant factors and growth rate
+df_growth_clean <- df_growth_rate %>%
+  dplyr::select(Temperature, Species, strain_ID, Week, Plate, Growth_Rate)
+
+#Not enough data at week 6
+df_growth_clean <- df_growth_clean %>% filter(Week != 6)
+
+```
+histogram of growth rate data modify
+```{r}
+df_summary_his <- df_growth_clean %>%
+  group_by(Species, strain_ID, Temperature, Plate) %>%
+  summarise(
+    Total_Growth_Rate = sum(Growth_Rate, na.rm = TRUE),
+    .groups = "drop"
+  )
+df_total <- df_summary_his %>%
+  mutate(Species = "Total")
+
+df_summary_his_total <- bind_rows(df_summary_his, df_total)
+ggplot(df_summary_his_total, aes(x = Total_Growth_Rate)) +
+  geom_histogram(binwidth = 0.1, fill = "skyblue", color = "black") +
+  facet_wrap(~ Species, scales = "free_y") +
+  labs(
+    title = "Histogram of Total Growth Rate (Week 1–5) by Species",
+    x = "Total Growth Rate",
+    y = "Frequency (Number of plates)"
+  ) +
+  theme_minimal()
+
+hist(df_growth_clean$Growth_Rate)
+```
+
+
+# 4. ANOVA Assumption Checks
+
+## 4.1 Visual Diagnostics  
+This section loops through each Species × Temperature combination,  
+fits `lm(Growth_Rate ~ Week)`, and runs diagnostic plots using `pls205_diagnostics()`.
+
+```{r visual-diagnostics}
+library(dplyr)
+library(PLS205)
+
+# Get all unique combinations of Species and Temperature
+species_temp_combos <- df_growth_clean %>%
+  dplyr::select(Species, Temperature) %>%
+  distinct()
+
+# Loop through and run diagnostics
+for (i in 1:nrow(species_temp_combos)) {
+  sp <- species_temp_combos$Species[i]
+  temp <- species_temp_combos$Temperature[i]
+  
+  cat("\n\n### Species:", sp, "| Temperature:", temp, "\n")
+  
+  subset_data <- df_growth_clean %>%
+    filter(Species == sp, Temperature == temp)
+  
+  model <- lm(Growth_Rate ~ Week, data = subset_data)
+  pls205_diagnostics(model)
+}
+```
+
+
+
+## 4.2 Statistical Assumption Tests  
+This section runs Shapiro-Wilk tests for normality of residuals and Levene’s test  
+for homogeneity of variance for each Species × Temperature linear model.
+
+```{r assumption-tests}
+library(car)
+
+# Create empty results table
+results <- data.frame(
+  Species = character(),
+  Temperature = character(),
+  Shapiro_p = numeric(),
+  Levene_p = numeric(),
+  Pass = character(),
+  stringsAsFactors = FALSE
+)
+
+# Loop to evaluate assumptions
+for (i in 1:nrow(species_temp_combos)) {
+  sp <- species_temp_combos$Species[i]
+  temp <- species_temp_combos$Temperature[i]
+  
+  subset_data <- df_growth_clean %>%
+    filter(Species == sp, Temperature == temp)
+  
+  model <- lm(Growth_Rate ~ Week, data = subset_data)
+  
+  # Shapiro-Wilk test
+  shapiro_p <- tryCatch(shapiro.test(resid(model))$p.value, error = function(e) NA)
+  
+  # Levene's Test
+  levene_p <- tryCatch(leveneTest(Growth_Rate ~ Week, data = subset_data)[1, "Pr(>F)"], error = function(e) NA)
+  
+  # Flag if both assumptions are met
+  pass_flag <- ifelse(!is.na(shapiro_p) & !is.na(levene_p) & shapiro_p > 0.05 & levene_p > 0.05, "*", "")
+  
+  results <- rbind(results, data.frame(
+    Species = sp,
+    Temperature = temp,
+    Shapiro_p = round(shapiro_p, 4),
+    Levene_p = round(levene_p, 4),
+    Pass = pass_flag
+  ))
+}
+
+# Output the results
+results
+```
+
+#Anova Model
+```{r}
+library(iccCounts)
+anova_growth_rate_lm <-lm(Growth_Rate ~ Week * Species * Temperature, data = df_growth_clean)
+anova_growth_rate_lmer <- lmer(Growth_Rate ~ Week * Species * Temperature +(1|strain_ID), data = df_growth_clean)
+summary(anova_growth_rate_lm)
+
+anova(anova_growth_rate_lm)
+summary(anova_growth_rate_lm)
+anova(anova_growth_rate_lmer)
+anova_growth_rate_lmer
+summary
+hist(resid(anova_growth_rate_lmer))
+
+```
+
+anova resid
+```{r}
+
+```
+
+
+```{r}
+# Load the package
+library(effectsize)
+
+
+
+# Get eta squared values
+eta_squared(anova_growth_rate_lm, partial = FALSE)  # Raw η² (like what we computed manually)
+
+# Optionally, get partial eta squared
+eta_squared(anova_growth_rate_lm, partial = TRUE)
+```
+
+#lmer is used to fit linear mixed-effect models, so it assumes that the residual error has a Gaussian distribution. If your dependent variable A is a binary outcome (e.g. a yes/no response), then the error distribution is binomial and not Gaussian.
+```{r}
+library(lme4)
+library(ggplot2)
+library(nortest)
+library(fitdistrplus)
+library(gamlss)
+# Extract residuals
+residuals <- resid(anova_growth_rate_lmer)
+
+# Convert to a data frame for plotting
+res_df <- data.frame(Residuals = residuals)
+
+# Plot histogram with normal curve overlay
+ggplot(res_df, aes(x = Residuals)) +
+  geom_histogram(aes(y = ..density..), bins = 30, fill = "lightblue", color = "black") +
+  stat_function(fun = dnorm,
+                args = list(mean = mean(residuals), sd = sd(residuals)),
+                color = "red", size = 1.2) +
+  theme_minimal() +
+  labs(title = "Histogram of Residuals with Normal Curve",
+       x = "Residuals",
+       y = "Density")
+
+
+# Plot ECDF
+plot(ecdf(residuals),
+     main = "ECDF of Residuals",
+     xlab = "Residuals",
+     ylab = "Cumulative Probability",
+     col = "blue",
+     lwd = 2)
+
+# Add normal CDF for comparison
+x_vals <- seq(min(residuals), max(residuals), length.out = 100)
+lines(x_vals, pnorm(x_vals, mean = mean(residuals), sd = sd(residuals)),
+      col = "red", lwd = 2, lty = 2)
+
+legend("bottomright", legend = c("Empirical CDF", "Normal CDF"),
+       col = c("blue", "red"), lty = c(1, 2), lwd = 2)
+
+plotdist(res_df$Residuals, histo = TRUE, demp = TRUE) #BEST HISTO EVUAL
+#check normality robust
+ad.test(res_df$Residuals) ##main one use for medium to large same size, robust against tail
+cvm.test(res_df$Residuals) ##obscured but more robust than shapiro, does not emphasis tail
+qqnorm(resid(anova_growth_rate_lm)); qqline(resid(anova_growth_rate_lm), col = "red")
+descdist(res_df$Residuals, discrete = FALSE, boot = 1000)
+fit <- fitDist(res_df$Residuals, k = 2, type = "real",trace = FALSE, try.gamlss = TRUE)
+summary(fit)
+wp(object = fit)
+
+
+
+
+```
+
+```{r}
+
+# Load required libraries
+library(lme4)          # for lmer
+library(gamlss.dist)   # for dSHASHo2
+library(ggplot2)       # for plotting
+
+# 1. Fit your model (if not already done)
+# Replace df_growth_clean with your actual dataset
+model <- lmer(Growth_Rate ~ Week * Species * Temperature + (1 | strain_ID), data = df_growth_clean)
+
+# 2. Extract and standardize residuals
+residuals_scaled <- scale(resid(model))
+res_df <- data.frame(Residuals = as.vector(residuals_scaled))
+
+# 3. Use SHASHo2 distribution parameters (from fitDist output)
+# eta.mu ~ 0 (so mu = 0), sigma and tau are on log scale
+mu <- 0
+sigma <- 1  # use 1 because we standardized residuals
+nu <- 0.35891
+tau <- exp(-4.24385)  # back-transform tau
+
+# 4. Generate SHASHo2 density values
+x_vals <- seq(min(res_df$Residuals) - 1, max(res_df$Residuals) + 1, length.out = 500)
+shash_df <- data.frame(
+  x = x_vals,
+  density = dSHASHo2(x_vals, mu = mu, sigma = sigma, nu = nu, tau = tau)
+)
+
+# 5. Plot: Histogram + SHASHo2 overlay
+ggplot(res_df, aes(x = Residuals)) +
+  geom_histogram(aes(y = ..density..), bins = 30, fill = "lightblue", color = "black") +
+  geom_line(data = shash_df, aes(x = x, y = density), color = "red", size = 1.2) +
+  labs(
+    title = "Histogram of Standardized Residuals with Fitted SHASHo2 Curve",
+    x = "Standardized Residuals",
+    y = "Density"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+
+```
+
+
+#lm model quality
+
+```{r}
+par(mfrow=c(1,2))
+plot(anova_growth_rate_lm) # Residual vs Fitted
+qqnorm(resid(anova_growth_lm)); qqline(resid(anova_growth_lm))
+r.squaredGLMM(anova_growth_lm)
+pls205_diagnostics(anova_growth_lm)
+pls205_diagnostics(anova_growth_lmer)
+```
+
+#lmermodel quality
+```{r}
+par(mfrow=c(1,2))
+plot(anova_growth_rate_lmer) # Residual vs Fitted
+qqnorm(resid(anova_growth_rate_lmer)); qqline(resid(anova_growth_rate_lmer))
+r.squaredGLMM(anova_growth_rate_lmer)
+hist(resid(anova_growth_rate_lm))
+hist(resid(anova_growth_rate_lmer))
+```
+
+```{r}
+AIC(anova_growth_rate_lm)
+AIC(anova_growth_rate_lmer)
+BIC(anova_growth_rate_lm)
+BIC(anova_growth_rate_lmer)
+```
+
+
+```{r}
+library(emmeans)
+
+# Compute estimated marginal means
+emm_growth_rate <- emmeans(anova_growth_rate_lmer, ~ Week | Species * Temperature)
+
+# Pairwise comparisons of Temperature within each Species
+contrast_results_growth_rate <- contrast(emm, method = "pairwise", adjust = "tukey")
+emm_growth_rate 
+# Show results
+summary(contrast_results_growth_rate)
+
+```
+
+## 5. Bayesian Model: Growth Rate ~ Week × Species × Temperature  
+This model estimates effects of Week, Species, Temperature, and their interactions  
+on Growth_Rate across the entire dataset.
+
+```{r fit-singular-bayesian-model, message=FALSE, warning=FALSE, cache=TRUE}
+library(brms)
+
+# Ensure Week, Species, and Temperature are factors
+df_growth_clean$Week <- as.factor(df_growth_clean$Week)
+df_growth_clean$Species <- as.factor(df_growth_clean$Species)
+df_growth_clean$Temperature <- as.factor(df_growth_clean$Temperature)
+
+# Fit the full Bayesian model
+brm_model_full <- brm(
+  formula = Growth_Rate ~ Week * Species * Temperature,
+  data = df_growth_clean,
+  family = student(),
+  prior = c(
+    prior(normal(0, 1), class = Intercept),
+    prior(normal(0, 1), class = b),
+    prior(exponential(1), class = sigma),
+    prior(gamma(2, 0.1), class = nu)
+  ),
+  chains = 8,
+  iter = 4000,
+  warmup = 2000,
+  control = list(adapt_delta = 0.99),
+  cores = 8,
+  seed = 123
+)
+
+
+```
+
+
+```{r model summary}
+brm_model_full
+
+```
+##bayesian model evaluation
+```{r}
+library(bayesplot)
+library(loo)
+library(shinystan)
+# Generate posterior predictive samples
+pp_data <- posterior_predict(brm_model_full, nsamples = 1000)
+
+# Ensure your observed data matches what the model used
+# Example assumes df_growth_clean is your dataset
+y_obs <- df_growth_clean$Growth_Rate
+
+
+
+summary(pp_data)
+hist(pp_data[1, ], breaks = 50)
+pp_check(brm_model_full)
+waic(brm_model_full)
+posterior_summary(brm_model_full, variable = "nu")
+
+looo <- loo(brm_model_full, 
+            moment_match = TRUE,
+            reloo = TRUE,
+            cores = 8)
+
+
+looo
+growth_rate_brm_fixed <- looo
+summary(growth_rate_brm_fixed)
+
+bayes_R2(brm_model_full)
+
+```
+
+
+## 6. Posterior Estimated Marginal Means (EMMs)## 6. Posterior Estimated Marginal Means (EMMs)## 6. Posterior Estimated Marginal Means (EMMs)
+```{r emmeans-extract, message=FALSE, warning=FALSE, cache=TRUE}
+library(emmeans)
+
+# Extract marginal means of Week nested within Species × Temperature
+emm_week <- emmeans(brm_model_full, ~ Week | Species * Temperature)
+
+# View a few rows
+summary(emm_week)
+```
+
+
+
+## 7. Plot EMMs by Week for each Species × Temperature
+```{r emmeans-plot, message=FALSE, warning=FALSE, cache=TRUE}
+library(ggplot2)
+library(dplyr)
+
+# Facet labels
+species_labels <- c(
+  "Cenococcum geophilum"   = "C. geophilum*",
+  "Laccaria bicolor"       = "L. bicolor*",
+  "Rhizopogon Evadens"     = "R. evadens",
+  "Suillus lakei"          = "S. lakei",
+  "Rhizopogon idahoensis"  = "R. idahoensis"
+)
+
+# Custom temperature color palette
+temp_colors <- c("15" = "#91bfdb", "20" = "#fdae61", "25" = "#d7191c")
+
+# Convert emm_week to dataframe and ensure Week is numeric
+emm_df <- as.data.frame(emm_week)
+emm_df$Week <- as.numeric(as.character(emm_df$Week))
+
+# Plot with continuous line through missing Week 2
+ggplot(emm_df, aes(x = Week, y = emmean, group = Temperature, color = Temperature)) +
+  geom_point(
+    aes(fill = Temperature),
+    shape = 21,
+    size = 1,
+    fill = "black"
+  ) +
+  geom_line() +
+  geom_segment(
+    data = data.frame(x = 2, xend = 2, y = -0.15, yend = 10),  # Adjust y-range to match tick size
+    inherit.aes = FALSE,
+    aes(x = x, xend = xend, y = y, yend = yend),
+    color = "white",
+    linewidth = 0.5
+  )+
+  geom_errorbar(aes(ymin = lower.HPD, ymax = upper.HPD), width = 0.2) +
+  facet_wrap(~ Species, nrow = 1, labeller = labeller(Species = species_labels)) +
+  scale_color_manual(values = temp_colors, name = "Temperature (°C)") +
+  labs(
+    title = "Bayesian Inferred Fungal Growth Rate Through 5 Weeks",
+    y = "Growth Rate (mm²/week)",
+    x = "Time (Week)"
+  ) +
+  scale_x_continuous(
+    breaks = 1:5,
+    labels = c("1", "2", "3", "4", "5"),  # hide label at Week 2,
+    expand = expansion(mult = c(0.05, 0.05))
+  ) +
+  scale_y_continuous(
+    limits = c(-0.2, 5.2)
+  )+
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    panel.grid = element_blank(),
+    panel.grid.major.y = element_line(color = "gray80"),
+    panel.grid.major.x = element_line(linetype = c(3,3), linewidth = 0.3,color = "gray80"),
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "gray85", color = NA),
+    strip.text = element_text(face = "italic", size = 10),
+    axis.text.x = element_text(size = 6, margin = margin(t = 4)),
+    axis.ticks.x = element_blank(),
+    panel.spacing = unit(1, "lines")
+  )
+```
+
+
+## 6.1 Extract Highest Posterior EMM by Species × Temperature
+```{r extract-max-emmean, message=FALSE, warning=FALSE, cache=TRUE}
+library(emmeans)
+library(dplyr)
+
+# Compute EMMs for Week within Species × Temperature
+emm_week <- emmeans(brm_model_full, ~ Week | Species * Temperature)
+
+# Convert to data frame
+emm_df <- as.data.frame(emm_week)
+
+# Identify the week with the highest estimated marginal mean per Species × Temperature
+max_emm <- emm_df %>%
+  group_by(Species, Temperature) %>%
+  slice_max(emmean, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+# View the result
+max_emm
+```
+## 6.2 Plot Niche Curve from Highest EMMs
+```{r plot-niche-curve-custom-colors, message=FALSE, warning=FALSE, cache=TRUE}
+library(ggplot2)
+
+# Define your color-blind friendly palette
+temp_colors <- c("15" = "#91bfdb", "20" = "#fdae61", "25" = "#d7191c")
+
+# Ensure Temperature is treated as factor for color mapping
+max_emm$Temperature <- factor(max_emm$Temperature, levels = c("15", "20", "25"))
+
+# Plot: Niche curve (Temperature vs Max Growth Rate) by Species
+ggplot(max_emm, aes(x = Temperature, y = emmean, group = Species, color = Temperature)) +
+  geom_point(size = 3) +
+  geom_line(aes(group = Species), color = "black", linetype = "dashed") +
+  geom_errorbar(aes(ymin = lower.HPD, ymax = upper.HPD), width = 0.2) +
+  facet_wrap(~ Species, scales = "free_y") +
+  scale_color_manual(values = temp_colors, name = "Temperature (°C)") +
+  labs(
+    title = "Thermal Niche Curve Based on Bayesian Max Posterior Growth Rate",
+    x = "Temperature (°C)",
+    y = "Max Estimated Growth Rate (mm²/week)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+
+## 6.4 Posterior Contrasts of Week × Temperature Within Each Species
+```{r all-week-temp-contrasts-by-species, message=FALSE, warning=FALSE, cache=TRUE}
+library(emmeans)
+library(dplyr)
+
+# Compute estimated marginal means: Week × Temperature within each Species
+emm_week_temp <- emmeans(brm_model_full, ~ Week * Temperature | Species)
+
+# Run pairwise contrasts: comparing all Week × Temperature combinations within each species
+week_temp_contrasts <- contrast(emm_week_temp, method = "pairwise", by = "Species", adjust = "none")
+
+# Convert to data frame
+contrast_df <- as.data.frame(week_temp_contrasts)
+
+# View first few contrasts
+head(contrast_df)
+```
+
+## 6.6 Format Contrast Table from max_emm Like Screenshot
+```{r format-contrast-table, cache=TRUE}
+library(dplyr)
+library(tidyr)
+
+# Create all pairwise comparisons within each species
+contrast_pairs <- max_emm %>%
+  dplyr::select(Species, Week, Temperature) %>%
+  mutate(
+    Label = paste0("Week", Week, " Temperature", Temperature)
+  ) %>%
+  group_by(Species) %>%
+  summarise(
+    contrast = combn(Label, 2, FUN = function(x) paste(x[1], "-", x[2]), simplify = TRUE),
+    .groups = "drop"
+  )
+
+# View formatted contrast table
+contrast_pairs
+```
+
+## 6.7 Filter Posterior Contrasts Based on Max EMM Contrast Labels
+```{r extract-relevant-contrasts, cache=TRUE}
+library(dplyr)
+
+# Generate formatted contrast labels from max_emm
+contrast_lookup <- max_emm %>%
+  dplyr::select(Species, Week, Temperature) %>%
+  mutate(label = paste0("Week", Week, " Temperature", Temperature)) %>%
+  group_by(Species) %>%
+  summarise(
+    contrast = combn(label, 2, FUN = function(x) paste(x[1], "-", x[2]), simplify = TRUE),
+    .groups = "drop"
+  )
+
+# Separate the contrast_df if not already done
+# Assuming `contrast_df` has a "Species" and "contrast" column from emmeans::contrast
+# and contrast labels are in the form "WeekX:TempA - WeekY:TempB"
+
+# Create a new contrast label column in contrast_df in the same format
+contrast_df_cleaned <- contrast_df %>%
+  mutate(
+    contrast_label = gsub(":", " Temperature", contrast) %>%
+                     gsub("Week", "Week", .)
+  )
+
+# Filter contrast_df to include only the ones defined in contrast_lookup
+relevant_contrasts <- contrast_df_cleaned %>%
+  semi_join(contrast_lookup, by = c("Species", "contrast_label" = "contrast"))
+
+# View the relevant filtered contrasts
+
+relevant_contrasts
+```
+
+
+## 6.8 Simplify Contrast Table: Estimate + Significance
+```{r simplify-contrast-table, cache=TRUE}
+# Use the previously created relevant_contrasts
+simplified_contrasts <- relevant_contrasts %>%
+  mutate(
+    significant = ifelse(lower.HPD > 0 | upper.HPD < 0, TRUE, FALSE)
+  ) %>%
+  dplyr::select(Species, contrast_label, estimate, significant)%>%
+  mutate(estimate = round(estimate, 2))
+
+
+simplified_contrasts
+```
+##Niche curve with significant
+
+**Figure 1BCaption:**  
+Thermal niche curves of five ectomycorrhizal fungal species based on the maximum posterior growth rate estimated from a Bayesian model: *Growth_Rate ~ Week × Temperature × Species*. Points represent the maximum estimated marginal mean growth rate (mm²/week) at each temperature, with 95% credible intervals. Dashed lines connect estimates within each species to illustrate thermal response curves. Week annotations (`Wk`) indicate the week time point at which the maximum growth was calculated for each temperature. The value of $\mu_{\text{post}}$, the estimated posterior mean growth rate at $15°C$, is shown beneath the corresponding point for each fungi. Asterisks (*) denote species represented by a single strain. Horizontal bars indicate pairwise comparisons across temperature within species; bars are shown only where the difference in posterior means is credibly non-zero (i.e., 95% highest posterior density intervals exclude zero). Annotated values reflect the mean difference in estimated growth rate creasing temperatures.
+
+```{r signif curve, cache=TRUE}
+
+# Ensure numeric x-axis for plotting
+max_emm$Temp_num <- as.numeric(as.character(max_emm$Temperature))
+
+max_emm_signif_plot <- max_emm
+max_emm_signif_plot <- max_emm_signif_plot %>%
+  rename("Temperature (°C)" = Temperature)
+
+# Add Temperature 14 and 26 as padding rows for each species
+pad_temps <- c(12,13, 14, 26, 27,28)
+
+# Create the padding rows
+padding_rows <- expand.grid(
+  Species = unique(max_emm$Species),
+  Temp_num = pad_temps
+) %>%
+  mutate(
+    `Temperature (°C)` = as.character(Temp_num),
+    Week = NA,
+    emmean = NA,
+    lower.HPD = NA,
+    upper.HPD = NA
+  ) %>%
+  dplyr::select(Week, Species, `Temperature (°C)`, emmean, lower.HPD, upper.HPD, Temp_num)
+
+# Bind to original dataframe
+max_emm_padded <- bind_rows(max_emm_signif_plot, padding_rows) %>%
+  arrange(Species, Temp_num)
+
+# Facet labels
+species_labels <- c(
+  "Cenococcum geophilum"   = "C. geophilum*",
+  "Laccaria bicolor"       = "L. bicolor*",
+  "Rhizopogon Evadens"     = "R. evadens",
+  "Suillus lakei"          = "S. lakei",
+  "Rhizopogon idahoensis"  = "R. idahoensis"
+)
+
+# Define your color-blind friendly palette
+temp_colors <- c("15" = "#91bfdb", "20" = "#fdae61", "25" = "#d7191c")
+
+# Ensure Temperature is treated as factor for color mapping
+max_emm$Temperature <- factor(max_emm$Temperature, levels = c("15", "20", "25"))
+
+#significant label according to contrast. See the simplified contrast table
+signif_df <- tibble::tribble(
+  ~Species,                    ~xmin, ~xmax, ~y_position, ~annotations,
+  "Cenococcum geophilum",       15.0,   20.0,   04.0,       "+1.65",  # 15 vs 20
+  "Cenococcum geophilum",       15.0,   25.0,   04.5,       "+1.77",  # 15 vs 25
+
+  "Laccaria bicolor",          15.0,   20.0,   05.3,       "+1.33",  # 15 vs 20
+  "Laccaria bicolor",          20.0,   25.0,   05.4,       "-1.23",  # 20 vs 25
+
+  "Rhizopogon Evadens",        15.0,   20.0,   2.0,       "-0.27",   # 15 vs 20
+  "Rhizopogon Evadens",        15.0,   25.0,   2.3,       "+0.40",   # 15 vs 25
+
+  "Rhizopogon idahoensis",     15.0,  25.0,   04.0,       "+1.23",  # 15 vs 25
+  "Rhizopogon idahoensis",     20.0,  25.0,   03.6,       "+0.96",  # 20 vs 25
+
+  "Suillus lakei",            15.0,  20.0,   4.95,       "+2.18",  # 15 vs 20
+  "Suillus lakei",            15.0,  25.0,   5.3,       "+0.27",  # 15 vs 25
+  "Suillus lakei",            20.0,  25.0,   5.1,       "-1.91"   # 20 vs 25
+)
+
+#labeling each point for what week they come from since we are using max mean growth rate regardlass of week
+
+week_df <- tibble::tribble(
+  ~Species,                    ~Temperature,  ~y_position, ~label,
+  "Cenococcum geophilum",          15.0,       1.35,       "mu[post]:1.89",  # 15 vs 20
+  "Cenococcum geophilum",          15.0,       1.55,       "Wk5",  # 15 vs 20
+  "Cenococcum geophilum",          20.0,       2.20,       "Wk5",  # 20 vs 25
+  "Cenococcum geophilum",          25.0,       3.25,       "Wk5",  # 20 vs 25
+  
+  "Laccaria bicolor",          15.0,       3.1,       "mu[post]:3.64",  # 15 vs 20
+  "Laccaria bicolor",          15.0,       3.3,       "Wk3",  # 15 vs 20
+  "Laccaria bicolor",          20.0,       3.9,       "Wk3",  # 20 vs 25
+  "Laccaria bicolor",          25.0,       3.2,       "Wk4",  # 20 vs 25
+  
+  "Rhizopogon Evadens",        15.0,       1.05,       "mu[post]:1.56",   # 15 vs 20
+  "Rhizopogon Evadens",        15.0,       1.25,       "Wk5",   # 15 vs 20
+  "Rhizopogon Evadens",        20.0,       1.70,       "Wk4",   # 15 vs 25
+  "Rhizopogon Evadens",        25.0,       1.30,       "Wk3",   # 15 vs 25
+  
+  "Rhizopogon idahoensis",     15.0,       1.4,       "mu[post]:2.05	",  # 15 vs 25
+  "Rhizopogon idahoensis",     15.0,       1.6,       "Wk5",  # 15 vs 25
+  "Rhizopogon idahoensis",     20.0,       2.0,       "Wk3",  # 20 vs 25
+  "Rhizopogon idahoensis",     25.0,       2.5,       "Wk5",  # 20 vs 25
+  
+
+  "Suillus lakei",            15.0,        2.0,       "mu[post]:2.47",  # 15 vs 20
+  "Suillus lakei",            15.0,        2.2,       "Wk5",  # 15 vs 20
+  "Suillus lakei",            20.0,        3.0,       "Wk4",  # 15 vs 25
+  "Suillus lakei",            25.0,        2.4,       "Wk3"   # 20 vs 25
+)
+
+
+# Plot: Niche curve (Temperature vs Max Growth Rate) by Species
+ggplot(max_emm_padded, aes(x = Temp_num, y = emmean, group = Species, color = `Temperature (°C)`)) +
+  geom_point(size = 3) +
+  geom_line(aes(group = Species), color = "black", linetype = "dashed") +
+  geom_errorbar(aes(ymin = lower.HPD, ymax = upper.HPD), width = 0.1) +
+  facet_wrap(~ Species, nrow = 1, labeller = labeller(Species = species_labels)) +
+  scale_color_manual(values = temp_colors, name = "Temperature (°C)") +
+  labs(
+    title = "Thermal Niche Curve with Bayesian Inferred Max Growth Rate",
+    x = "",
+    y = "Growth Rate (mm²/week)"
+  ) +
+  geom_signif(
+    data = signif_df,
+    aes(xmin = xmin, xmax = xmax, annotations = annotations, y_position = y_position),
+    manual = TRUE,
+    inherit.aes = FALSE,
+    textsize = 2,
+    tip_length = 0.01
+  ) +
+  geom_label(
+  data = week_df,
+  aes(x = Temperature, y = y_position, label = label),
+  inherit.aes = FALSE,
+  size = 2,
+  parse = TRUE
+  )+
+  labs(color = "Temperature\n(°C)")+
+  theme_minimal() +
+  theme_minimal(base_size = 12)  +
+  theme(
+    legend.position = "bottom",
+    panel.grid.major.y = element_line(color = "gray80"),  # turn on horizontal grid
+    panel.grid.major.x = element_blank(),                 # turn off vertical grid
+    panel.grid.minor = element_blank(),                    # turn off all minor grids
+    panel.grid = element_blank(),
+    strip.background = element_rect(fill = "gray85", color = NA),
+    strip.text = element_text(face = "italic", size = 10),
+    axis.text.x = element_blank()
+  )
+  
+simplified_contrasts
+max_emm%>%
+  mutate(emmean = round(emmean, 2))
+```
+
+
+

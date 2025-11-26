@@ -1,0 +1,149 @@
+---
+title: "Revised TEMP Analysis"
+author: "Sarif Morningstar"
+date: "2025-04-07"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Load library
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(viridis)
+library(tidyr)
+library(car)
+library(multcompView)
+library(agricolae)
+library(ggsignif)
+library(report)
+library(multcomp)
+library(growthcurver)
+library (gridExtra)
+library(lme4)
+library(emmeans)
+library(ggplot2)
+library(dplyr)
+library(PLS205)
+library(lmerTest)
+
+```
+
+Load data
+
+```{r}
+raw <- read.csv("Rosalynn Tidy data.csv")
+names(raw)[1]<-"Temperature"
+str(raw)
+```
+
+Change to appropriate variable type
+
+```{r}
+raw$Temperature <- as.factor(raw$Temperature)
+raw$Species <- as.factor(raw$Species)
+raw$strain_ID <- as.factor(raw$strain_ID)
+raw$Week <- as.factor(raw$Week)
+raw$Plate <- as.factor(raw$Plate)
+raw$Growth <- as.numeric(raw$Growth)
+final_week <- raw %>% filter(Week == 5) ## for analysis 1a
+str(final_week)
+```
+
+Analysis 1: Interspecies Variation
+
+1a: Specific effect at different temp final week
+
+```{r}
+ggplot(data = final_week, aes(x = Temperature, y = Growth)) + 
+  geom_boxplot(aes(group = interaction(Temperature,Species),color = Species)) +
+  theme_bw()
+```
+
+Building model and checking assumption
+```{r}
+###Model
+temp_species_model <- lmer(Growth ~ Temperature + Species:Temperature + (1|strain_ID), data = final_week)
+###Assumption check
+pls205_diagnostics(temp_species_model) ###may not pass normality, look like it pass variance test
+```
+Comparing Mean
+```{r}
+###comparing means
+species_means_by_temp <- emmeans(temp_species_model, specs = 'Species',by = 'Temperature')
+print(species_means_by_temp)
+
+```
+Species comparison within each temp:
+```{r}
+species_effects_by_temp = contrast(species_means_by_temp,
+                           method = 'trt.vs.ctrl',
+                           ref = 'Cenococcum geophilum',
+                           name = 'Species_effect')
+print(summary(species_effects_by_temp,infer = c(T,T)))
+```
+Boneferri Inference
+```{r}
+alpha = 0.05
+k = 3
+level = 1-alpha/k
+print(summary(species_effects_by_temp,infer = c(T,F),level = level))
+```
+p-Valye
+```{r}
+pval_table = summary(species_effects_by_temp,infer = c(F,T),level = level,as.df = TRUE)
+pval_table$`p.value` = pmin(1,pval_table$`p.value` * 5)
+print(pval_table)
+```
+Confirming with Anova
+```{r}
+print(anova(temp_species_model)) #No pvalue????
+```
+Visualize
+```{r}
+plot(species_effects_by_temp,level = 1-0.05/5)
+```
+
+Analysis 1B: Interaction effect
+
+```{r}
+species_interaction_model <- lmer(Growth ~ Species * Temperature + (1 | strain_ID), data = final_week)
+anova(species_interaction_model)
+```
+
+means
+```{r}
+interaction_effects <- emmeans(species_interaction_model, ~ Temperature | Species)
+print(interaction_effects)
+```
+
+```{r}
+# Compute species-specific temperature effects
+species_temp_effects <- contrast(emmeans(temp_species, ~ Species | Temperature),
+                                 method = "trt.vs.ctrl",
+                                 ref = 1)  # or choose a relevant ref like Cenococcum
+
+# Regroup by Species
+regrouped_species_temp_effects <- update(species_temp_effects,
+                                         by = "contrast",
+                                         adjust = "none")
+
+
+```
+Estimating effect
+```{r}
+interaction_effects_vs_species <- contrast(regrouped_species_temp_effects,
+                                           method = "trt.vs.ctrl",
+                                           name = "Temperature_effects_on_Species_effects")
+print(summary(interaction_effects_vs_species,infer = c(T,T),level = 1-0.05/1))
+```
+
+
+```{r}
+emmip(species_interaction_model,Species~Temperature,CIs = T)
+```
+

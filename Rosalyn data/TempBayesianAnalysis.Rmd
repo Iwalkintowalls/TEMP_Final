@@ -1,0 +1,371 @@
+---
+title: "TempAnalysis Bayesian"
+author: "Sarif Morningstar"
+date: "2025-05-23"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1. Libraries
+```{r load-libraries, echo=FALSE}
+library(ggplot2)
+library(dplyr)
+library(viridis)
+library(tidyr)
+library(car)
+library(multcompView)
+library(agricolae)
+library(ggsignif)
+library(report)
+library(multcomp)
+library(growthcurver)
+library(gridExtra)
+library(lme4)
+library(emmeans)
+library(PLS205)
+library(nlme)
+library(viridisLite)
+library(simr)
+library(bayesplot)
+library(brms)
+library(bayestestR)
+library(ggforce)
+```
+
+# 2. Data Import & Preparation
+```{r import-data}
+raw <- read.csv("Rosalynn Tidy data.csv")
+names(raw)[1] <- "Temperature"
+str(raw)
+```
+
+```{r clean-data}
+raw$Temperature <- as.factor(raw$Temperature)
+raw$Species <- as.factor(raw$Species)
+raw$strain_ID <- as.factor(raw$strain_ID)
+raw$Week <- as.factor(raw$Week)
+raw$Plate <- as.factor(raw$Plate)
+raw$Growth <- as.numeric(raw$Growth)
+
+# Subset to final week only
+final_week <- raw %>% filter(Week == 5)
+str(final_week)
+```
+
+# 3. Exploratory Visualization
+
+### 3.1 Growth by Temperature and Species (Jittered Points)
+```{r plot-jitter-by-species}
+ggplot(final_week, aes(x = Temperature, y = Growth, color = Species)) +
+  geom_jitter(width = 0.2, size = 2, alpha = 0.7) +
+  theme_minimal() +
+  labs(
+    title = "Individual Growth at Final Week (Week 5) by Temperature and Species",
+    x = "Temperature (°C)",
+    y = "Growth (mm²)",
+    color = "Species"
+  ) +
+  scale_color_viridis_d()
+```
+
+### 3.2 Growth by Temperature and Species (Boxplot + Jitter)
+```{r plot-boxplot-jitter}
+ggplot(final_week, aes(x = Temperature, y = Growth, fill = Species)) +
+  geom_boxplot(position = position_dodge(0.8), alpha = 0.4, outlier.shape = NA) +
+  geom_jitter(aes(color = Species), position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8), size = 2, alpha = 0.9) +
+  geom_vline(xintercept = c(1.5, 2.5), linetype = "dashed", color = "gray60") +
+  theme_minimal() +
+  labs(
+    title = "Growth at Final Week (Week 5) by Temperature and Species",
+    x = "Temperature (°C)",
+    y = "Growth (mm²)",
+    fill = "Species",
+    color = "Species"
+  ) +
+  scale_fill_viridis_d() +
+  scale_color_viridis_d()
+```
+
+# 4. ANOVA Assumption Checks
+
+### 4.1 Visual Diagnostics
+```{r diagnostics-pls205}
+species_list <- unique(final_week$Species)
+for (sp in species_list) {
+  cat("\n\n### Species:", sp, "\n")
+  subset_data <- final_week %>% filter(Species == sp)
+  model <- lm(Growth ~ Temperature, data = subset_data)
+  pls205_diagnostics(model)
+}
+```
+
+### 4.2 Statistical Assumption Tests
+```{r assumption-tests}
+results <- data.frame(Species = character(), Shapiro_p = numeric(), Levene_p = numeric(), Pass = character(), stringsAsFactors = FALSE)
+for (sp in species_list) {
+  subset_data <- final_week %>% filter(Species == sp)
+  model <- lm(Growth ~ Temperature, data = subset_data)
+  shapiro_p <- shapiro.test(resid(model))$p.value
+  levene_p <- leveneTest(Growth ~ Temperature, data = subset_data)[1, "Pr(>F)"]
+  pass_flag <- ifelse(shapiro_p > 0.05 & levene_p > 0.05, "*", "")
+  results <- rbind(results, data.frame(Species = sp, Shapiro_p = round(shapiro_p, 4), Levene_p = round(levene_p, 4), Pass = pass_flag))
+}
+results
+```
+
+# 5. Final Week Growth Analysis by Species (Bayesian Only)
+---
+### Assumption Testing and Model Justification
+
+Prior to Bayesian modeling, normality and homogeneity of variance were assessed for each species using the Shapiro-Wilk test and Levene’s test, respectively. The results are summarized below:
+
+| Species                | Shapiro-Wilk p | Levene’s p | Passed Both? | Model Response                                |
+|------------------------|----------------|------------|--------------|-----------------------------------------------|
+| Suillus lakei          | < 0.0001       | 0.1020     | No           | Student’s t-likelihood used to address non-normal residuals. No strong heteroscedasticity. |
+| Rhizopogon Evadens     | 0.0289         | 0.1847     | No           | Student’s t-likelihood used to account for mild non-normality. |
+| Rhizopogon idahoensis  | 0.1944         | 0.0041     | No           | Gaussian model with heteroscedastic structure would be ideal; Student’s t-likelihood provides added robustness. |
+| Cenococcum geophilum   | 0.2984         | 0.0630     | Yes (*)      | Model assumptions satisfied. |
+| Laccaria bicolor       | 0.9437         | 0.6798     | Yes (*)      | Model assumptions satisfied. |
+
+Interpretation:  
+Although only *Cenococcum geophilum* and *Laccaria bicolor* met both assumptions, the Bayesian model—with its robust Student’s t-distribution—appropriately addresses the violations present in the other species. This supports the decision to use a unified modeling approach across all taxa.
+---
+
+## 5.1 Model Fitting
+```{r bayes-full-model,cache=TRUE, message=FALSE, warning=FALSE}
+full_model <- brm(
+  Growth ~ Species * Temperature + (1 | strain_ID),
+  data = final_week,
+  family = student(),
+  chains = 4,
+  iter = 4000,
+  cores = 8,
+  seed = 123,
+  control = list(adapt_delta = 0.95)
+)
+```
+
+## 5.2 Model Summary
+```{r model-summary}
+summary(full_model)
+```
+---
+
+### Bayesian Model Diagnostic Interpretation
+
+This model fits a Bayesian hierarchical linear regression using a Student’s t-distribution for the response variable (`Growth`) with fixed effects for `Species`, `Temperature`, and their interaction, and a random intercept for `strain_ID`.
+
+Key observations:
+
+1. **Convergence Diagnostics**:  
+   All Rhat values are 1.00, indicating that all four MCMC chains have converged.  
+   Effective sample sizes (Bulk_ESS and Tail_ESS) exceed 4000 for all parameters, suggesting stable and well-sampled posterior distributions.
+
+2. **Distributional Assumptions**:  
+   The Student’s t-distribution was used to account for potential deviations from normality.  
+   The estimated degrees of freedom parameter (`nu ≈ 5.2`) indicates moderate heavy-tailed behavior, supporting the appropriateness of the t-distribution over a Gaussian likelihood.
+
+3. **Random Effects Structure**:  
+   The model includes a group-level intercept for `strain_ID`, with an estimated standard deviation of 3.09 (95% CI: [1.82, 5.46]).  
+   This suggests meaningful between-strain variability in baseline growth, justifying the inclusion of random effects.
+
+4. **Fixed Effects and Interaction Terms**:  
+   Estimates for species, temperature, and their interactions are accompanied by 95% highest posterior density (HPD) intervals.  
+   Several contrasts, particularly interactions involving *Laccaria bicolor*, *Rhizopogon evadens*, and *Cenococcum geophilum*, have HPD intervals that exclude zero, indicating credible species-specific temperature responses.  
+   These intervals provide direct probabilistic statements about parameter uncertainty, in contrast to confidence intervals derived from frequentist approaches.
+
+**Conclusion**:  
+This model meets the criteria for convergence, stability, appropriate error structure, and interpretability of group-level effects. It is suitable for inferring species-specific responses to temperature in the context of fungal growth at Week 5, accounting for both fixed and hierarchical variation.
+---
+
+## 5.3 Posterior Estimated Marginal Means
+```{r posterior-summary-emmeans, message=FALSE}
+full_emm <- emmeans(full_model, ~ Species | Temperature)
+full_emm
+```
+---
+### Interpreting Posterior Marginal Means (emmeans) and HPD Intervals
+
+The `emmeans()` output from the Bayesian model provides **posterior estimated marginal means** for each species × temperature combination. These are model-derived estimates of average growth that incorporate:
+- All available data,
+- The model structure (e.g., species × temperature interactions, strain-level variation),
+- And uncertainty from the posterior distribution.
+
+Each mean is accompanied by a **95% Highest Posterior Density (HPD) interval**. This HPD interval represents the range of values that contains the **most credible 95%** of the posterior distribution for the group mean.
+
+**Interpretation of non-contrast emmeans and HPD intervals:**
+- The **posterior mean** is the central tendency (often the median) of the predicted group mean growth, given the model and data.
+- The **95% HPD interval** means that there is a 95% probability that the true group mean lies within this interval, assuming the model is correct.
+- This interpretation is **probabilistic**, in contrast to the frequentist confidence interval which is tied to hypothetical repeated sampling.
+
+**Example:**
+> For *Rhizopogon idahoensis* at 25°C, the estimated marginal mean growth is 12.59 mm², with a 95% HPD interval of [9.04, 16.58].  
+> This means that, according to the model, there is a 95% chance that the true mean growth at this condition lies within this range.
+
+These posterior means are useful for:
+- Comparing species’ average performance at a given temperature,
+- Visualizing species-specific thermal response curves,
+- And identifying potential optima or performance thresholds.
+
+---
+
+## 5.4 Pairwise Temperature Contrasts by Species
+```{r pairwise-temperature-within-species, message=FALSE}
+pairwise_species <- emmeans(full_model, pairwise ~ Temperature | Species)
+pairwise_species$contrasts
+```
+
+## 5.5 Contrast Significance Table (Full)
+```{r contrast-significance-table, echo=TRUE}
+contrast_df <- as.data.frame(pairwise_species$contrasts) %>%
+  mutate(Significant = ifelse(lower.HPD > 0 | upper.HPD < 0, "Yes", "No")) %>%
+  rename(Contrast = contrast, Estimate = estimate, Lower_95 = lower.HPD, Upper_95 = upper.HPD)
+contrast_df
+```
+---
+### Interpreting Posterior Contrasts and HPD Intervals
+
+The pairwise contrasts computed by `emmeans()` from a Bayesian model represent **posterior distributions of the difference in mean growth** between two temperature conditions *within the same species*.
+
+Each contrast includes:
+- A **point estimate** (typically the posterior median) of the difference in means,
+- And a **95% Highest Posterior Density (HPD) interval**, which defines the most probable 95% of the posterior distribution for that difference.
+
+**Interpretation of HPD intervals in contrasts:**
+- If the **95% HPD interval excludes 0**, the contrast is considered **statistically credible** at the 95% level.
+- This implies that, according to the posterior distribution, there is at least a 95% probability that there is a true difference in growth between the two temperature conditions.
+
+**Why must the interval not include 0?**  
+Zero represents “no difference” between groups.  
+- If 0 lies within the HPD interval, then it is a **plausible value** for the true difference.
+- In that case, we cannot credibly conclude that a difference exists.
+- Conversely, if **all 95% of the most probable values lie above or below 0**, then it is **unlikely** the true difference is 0, and we can infer a credible difference exists.
+
+**Example:**
+> For *Cenococcum geophilum*, the contrast between 15°C and 25°C has an estimated difference of −6.99 mm² with a 95% HPD interval of [−8.29, −5.70].  
+> Because the interval does not include zero, we interpret this as a **statistically credible difference**—growth at 25°C is credibly higher than at 15°C.
+
+This approach enables rigorous comparisons of temperature effects **within species**, supporting conclusions about thermal sensitivity or ecological niche preference.
+
+---
+## 5.6 Simplified Contrast Table
+```{r simplified-contrast-table, echo=TRUE}
+simplified_contrast_df <- contrast_df %>%
+  dplyr::select(Species, Contrast, Estimate, Significant) %>%
+  mutate(Estimate = round(Estimate, 2))
+simplified_contrast_df
+```
+
+## 5.7 Final Figure 1 with Posterior Means and Significant Contrasts
+
+Figure 1. Week 5 fungal growth across temperature treatments, shown by species.
+Each panel shows one fungal species. Colored jittered points represent raw individual growth measurements from replicate plates; boxplots summarize the distribution per temperature (15°C = blue, 20°C = orange, 25°C = red).
+Black points indicate posterior mean growth estimates for each species × temperature combination, derived from a hierarchical Bayesian model (brms).
+Bracketed annotations indicate statistically credible pairwise temperature contrasts, where the 95% highest posterior density (HPD) interval excludes 0. Symbols “+” or “−” denote the direction of mean change with increasing temperature.
+Asterisk (*) indicates species represented by a single strain, while others include multiple strains modeled with random intercepts.
+
+```{r plot-bayesian-significance-final, message=FALSE, warning=FALSE}
+library(ggplot2)
+library(dplyr)
+library(ggsignif)
+
+simplified_contrast_df
+
+# Extract posterior marginal means
+posterior_means <- as.data.frame(emmeans(full_model, ~ Species * Temperature))
+posterior_means$Temperature <- as.numeric(as.character(posterior_means$Temperature))
+
+
+# Ensure numeric x-axis for plotting
+final_week$Temp_num <- as.numeric(as.character(final_week$Temperature))
+
+final_week_signif_plot <- final_week
+final_week_signif_plot <- final_week_signif_plot %>%
+  rename("Temperature (°C)" = Temperature)
+
+# Facet labels
+species_labels <- c(
+  "Cenococcum geophilum"   = "C. geophilum*",
+  "Laccaria bicolor"       = "L. bicolor*",
+  "Rhizopogon Evadens"     = "R. evadens",
+  "Suillus lakei"          = "S. lakei",
+  "Rhizopogon idahoensis"  = "R. idahoensis"
+)
+
+# Color palette
+temp_colors <- c("15" = "#91bfdb", "20" = "#fdae61", "25" = "#d7191c")
+
+# Define exact coordinates for significant contrasts (from emmeans)
+signif_df <- tibble::tribble(
+  ~Species,                    ~xmin, ~xmax, ~y_position, ~annotations,
+  "Cenococcum geophilum",       15.0,   20.0,   09.2,       "+4.95",  # 15 vs 20
+  "Cenococcum geophilum",       15.0,   25.0,   13.5,       "+6.99",  # 15 vs 25
+  "Cenococcum geophilum",       20.0,   25.0,   12.5,       "+2.05",  # 20 vs 25
+
+  "Laccaria bicolor",          15.0,   20.0,   19.2,       "+2.89",  # 15 vs 20
+  "Laccaria bicolor",          15.0,   25.0,   20.0,       "-2.93",  # 20 vs 25
+
+  "Rhizopogon Evadens",        15.0,   20.0,   7.8,       "+1.82",   # 15 vs 20
+  "Rhizopogon Evadens",        15.0,   25.0,   8.6,       "+2.43",   # 15 vs 25
+
+  "Rhizopogon idahoensis",     15.0,  20.0,   14.0,       "+3.34",  # 15 vs 20
+  "Rhizopogon idahoensis",     15.0,  25.0,   19.0,       "+6.51",  # 15 vs 25
+  "Rhizopogon idahoensis",     20.0,  25.0,   17.8,       "+3.18",  # 20 vs 25
+
+  "Suillus lakei",            15.0,  20.0,   17.3,       "+3.85",  # 15 vs 20
+  "Suillus lakei",            15.0,  25.0,   19.1,       "+2.50",  # 15 vs 25
+  "Suillus lakei",            20.0,  25.0,   18.0,       "-1.35"   # 20 vs 25
+)
+
+
+# Final plot
+ggplot(final_week_signif_plot, aes(x = Temp_num, y = Growth, fill = `Temperature (°C)`)) +
+  geom_boxplot(aes(group = interaction(Species, Temp_num)),
+               outlier.shape = NA, alpha = 0.5, width = 3.5, color = "black",
+               position = position_dodge2(width= 0.5, preserve = "total")) +
+  geom_jitter(aes(color = `Temperature (°C)`, show.legend = FALSE),
+              width = 0.7, size = 2, alpha = 0.9) +
+  geom_point(
+  data = posterior_means,
+  aes(x = Temperature, y = emmean),
+  shape = 21,
+  size = 2,
+  fill = "black",
+  inherit.aes = FALSE
+  )+
+  geom_signif(
+    data = signif_df,
+    aes(xmin = xmin, xmax = xmax, annotations = annotations, y_position = y_position),
+    manual = TRUE,
+    inherit.aes = FALSE,
+    textsize = 2,
+    tip_length = 0.01
+  ) +
+  facet_wrap(~ Species, nrow = 1, labeller = labeller(Species = species_labels)) +
+  scale_fill_manual(values = temp_colors) +
+  scale_color_manual(values = temp_colors) +
+  scale_x_continuous(
+    breaks = c(1, 2, 3),
+    labels = c("15", "20", "25")
+  ) +
+  labs(
+    title = "Week 5 Growth by Temperature Within Species",
+    y = "Growth (mm²)",
+    x = ""
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid = element_blank(),
+    strip.background = element_rect(fill = "gray85", color = NA),
+    strip.text = element_text(face = "italic", size = 10),
+    axis.text.x = element_text(angle = 0, hjust = 0.5)
+  )
+
+
+```
+

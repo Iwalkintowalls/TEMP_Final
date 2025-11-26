@@ -1,0 +1,529 @@
+---
+title: "Final_Temp_V1"
+author: "Sarif Morningstar"
+date: "2025-11-24"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1. Libraries
+```{r load-libraries, echo=FALSE}
+library(ggplot2)
+library(dplyr)
+library(viridis)
+library(tidyr)
+library(car)
+library(multcompView)
+library(agricolae)
+library(ggsignif)
+library(report)
+library(multcomp)
+library(growthcurver)
+library(gridExtra)
+library(lme4)
+library(emmeans)
+library(PLS205)
+library(nlme)
+library(viridisLite)
+library(simr)
+library(bayesplot)
+library(brms)
+library(bayestestR)
+library(ggforce)
+```
+
+```{r import-data}
+raw <- read.csv("Rosalynn Tidy data.csv")
+names(raw)[1] <- "Temperature"
+str(raw)
+```
+
+# 2. Exploratory Visualization
+
+### 2.1 Clean data type and analyze by final week
+```{r clean-data}
+raw$Temperature <- as.factor(raw$Temperature)
+raw$Species <- as.factor(raw$Species)
+raw$strain_ID <- as.factor(raw$strain_ID)
+raw$Week <- as.factor(raw$Week)
+raw$Plate <- as.factor(raw$Plate)
+raw$Growth <- as.numeric(raw$Growth)
+
+# Subset to final week only
+final_week <- raw %>% filter(Week == 5)
+str(final_week)
+```
+
+
+### 2.2 Growth by Temperature and Species (Boxplot + Jitter)
+```{r plot-boxplot-jitter}
+ggplot(final_week, aes(x = Temperature, y = Growth, fill = Species)) +
+  geom_boxplot(position = position_dodge(0.8), alpha = 0.4, outlier.shape = NA) +
+  geom_jitter(aes(color = Species), position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8), size = 2, alpha = 0.9) +
+  geom_vline(xintercept = c(1.5, 2.5), linetype = "dashed", color = "gray60") +
+  theme_minimal() +
+  labs(
+    title = "Growth at Final Week (Week 5) by Temperature and Species",
+    x = "Temperature (°C)",
+    y = "Growth (mm²)",
+    fill = "Species",
+    color = "Species"
+  ) +
+  scale_fill_viridis_d() +
+  scale_color_viridis_d()
+```
+
+# 3. Building Model
+###3.1 No temperature level replication. Within temperature comparison for final growth only valid. High False Positive if infer using Temperature level comparison due to psuedoreplication. Hence it is statistically rigorous to build three seperate model. The random effect (1 | Species:strain_ID) is the same for (1 | strain_ID), making the notation explicit per species for my own tracking. 
+
+```{r}
+library(lme4)
+library(lmerTest)
+m_15 <- lmer(Growth ~ Species + (1 | Species:strain_ID),
+             data = subset(final_week, Temperature == "15"))
+
+m_20 <- lmer(Growth ~ Species + (1 | Species:strain_ID),
+             data = subset(final_week, Temperature == "20"))
+
+m_25 <- lmer(Growth ~ Species + (1 | Species:strain_ID),
+             data = subset(final_week, Temperature == "25"))
+
+```
+
+
+###3.2 significant of random effect
+```{r}
+r15 <- ranova(m_15)
+r20 <- ranova(m_20)
+r25 <- ranova(m_25)
+
+
+## 4. Convert each ranova result to a data.frame and tag with Temperature
+r15_df <- as.data.frame(r15)
+r15_df$Temperature <- "15"
+
+r20_df <- as.data.frame(r20)
+r20_df$Temperature <- "20"
+
+r25_df <- as.data.frame(r25)
+r25_df$Temperature <- "25"
+
+## 5. Combine into one table
+random_effect_table <- rbind(r15_df, r20_df, r25_df)
+
+## Optional: move Temperature to the first column
+random_effect_table <- random_effect_table[, c(ncol(random_effect_table),
+                                               1:(ncol(random_effect_table) - 1))]
+
+random_effect_table
+
+```
+
+###random effect significant all significant in model Pr<0.05
+
+
+# 4. Comparision Analysis Species in each temperature
+### 4.1 Calculate mean
+
+```{r}
+library(emmeans)
+
+emm_15 <- emmeans(m_15, ~ Species)
+emm_20 <- emmeans(m_20, ~ Species)
+emm_25 <- emmeans(m_25, ~ Species)
+
+
+
+```
+### 4.2 Pairwise comparison with Standard Tukey. 
+```{r}
+pairs_15 <- pairs(emm_15, adjust = "tukey")
+pairs_20 <- pairs(emm_20, adjust = "tukey")
+pairs_25 <- pairs(emm_25, adjust = "tukey")
+
+pairs_20
+```
+```{r}
+## 5. Convert to data frames and tag with Temperature
+df15 <- as.data.frame(pairs_15)
+df15$Temperature <- "15"
+
+df20 <- as.data.frame(pairs_20)
+df20$Temperature <- "20"
+
+df25 <- as.data.frame(pairs_25)
+df25$Temperature <- "25"
+
+## 6. Combine all temperatures into one table
+species_comparisons <- rbind(df15, df20, df25)
+
+## Optional: move Temperature to first column
+species_comparisons <- species_comparisons[, c(ncol(species_comparisons),
+                                               1:(ncol(species_comparisons) - 1))]
+
+# Keep only significant comparisons at alpha = 0.05
+signif_species_comparisons <- subset(species_comparisons, p.value < 0.05)
+
+signif_species_comparisons
+
+```
+
+### 4.4 graph
+
+
+```{r}
+library(tibble)
+library(dplyr)
+library(forcats)
+library(ggplot2)
+
+## 0. Clean up Species names once -----------------------------
+
+## Example: fix capitalization of Rhizopogon evadens
+final_week <- final_week %>%
+  mutate(
+    Species = fct_recode(
+      Species,
+      "Rhizopogon evadens" = "Rhizopogon Evadens"  # adjust old level -> new level
+    )
+  )
+
+## Make sure the same spelling is used in the label tibble
+sig_labels <- tribble(
+  ~Temperature, ~Species,                ~y,  ~label,
+  "15",        "Cenococcum geophilum",    5,  "b",
+  "15",        "Laccaria bicolor",       16,  "a",
+  "15",        "Rhizopogon evadens",     10,  "b",
+  "15",        "Rhizopogon idahoensis",  10,  "b",
+  "15",        "Suillus lakei",          10,  "b"
+)
+
+## 1. Facet labels for Temperature with °C --------------------
+
+temp_labs <- c(
+  "15" = "15 \u00B0C",
+  "20" = "20 \u00B0C",
+  "25" = "25 \u00B0C"
+)
+
+## 2. Plot -----------------------------------------------------
+
+ggplot(final_week, aes(x = Species, y = Growth, color = Species)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.6, size = 1.5) +
+  facet_wrap(
+    ~ Temperature,
+    labeller = labeller(Temperature = temp_labs)
+  ) +
+  ## manual significance labels
+  geom_label(
+    data = sig_labels,
+    aes(x = Species, y = y, label = label),
+    inherit.aes = FALSE,
+    size = 3,
+    label.size = 0
+  ) +
+  ## color-blind-friendly palette
+  scale_color_viridis_d(end = 0.9) +
+  ## y axis: start at 0, only major marks
+  scale_y_continuous(
+    limits = c(0, NA),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  ## axis + legend labels
+  labs(
+    y     = expression(Growth~(mm^2)),
+    color = "Species"
+  ) +
+  theme_bw() +
+  theme(
+    # grey facet strips
+    strip.background = element_rect(fill = "grey85", color = NA),
+    strip.text       = element_text(face = "bold"),
+
+    # italicize species names in the legend
+    legend.text      = element_text(face = "italic"),
+
+    # hide x-axis labels, ticks, and title
+    axis.title.x = element_blank(),
+    axis.text.x  = element_blank(),
+    axis.ticks.x = element_blank(),
+
+    # keep only major y gridlines
+    panel.grid.minor.y = element_blank()
+  )
+
+```
+#5 Coefficient of variation. Mean centric variance increase with more strains, hence it would be good to include Coeffiecient of variation.
+
+### 5.1 Raw table
+```{r}
+library(dplyr)
+library(tibble)
+
+cv_table <- final_week %>%
+  group_by(Species, Temperature) %>%
+  summarise(
+    mean_growth = mean(Growth, na.rm = TRUE),
+    sd_growth   = sd(Growth,   na.rm = TRUE),
+    Coefficient_of_Variation = 100 * sd_growth / mean_growth,
+    .groups = "drop"
+  ) %>%
+  ## manually flag which species have multiple strains
+  mutate(
+    Multiple_Strain = case_when(
+      Species %in% c("Cenococcum geophilum", "Laccaria bicolor") ~ FALSE,
+      TRUE ~ TRUE
+    )
+  ) %>%
+  ## keep only the requested columns (and optionally round CV)
+  transmute(
+    Species,
+    Temperature,
+    Coefficient_of_Variation = round(Coefficient_of_Variation, 2),
+    Multiple_Strain
+  )
+
+cv_table
+
+```
+
+### 5.2 averaged by species
+```{r}
+library(dplyr)
+
+cv_species <- final_week %>%
+  ## CV per Species × Temperature
+  dplyr::group_by(Species, Temperature) %>%
+  summarise(
+    mean_growth = mean(Growth, na.rm = TRUE),
+    sd_growth   = sd(Growth,   na.rm = TRUE),
+    CV          = 100 * sd_growth / mean_growth,
+    .groups = "drop"
+  ) %>%
+  ## average CV across temperatures, per Species
+  group_by(Species) %>%
+  summarise(
+    Coefficient_of_Variation = mean(CV, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  ## manually flag multiple strains (everything except Cenococcum + Laccaria)
+  mutate(
+    Multiple_Strain = case_when(
+      Species %in% c("Cenococcum geophilum", "Laccaria bicolor") ~ FALSE,
+      TRUE ~ TRUE
+    ),
+    Coefficient_of_Variation = round(Coefficient_of_Variation, 2)
+  ) %>%
+  dplyr::select(Species, Coefficient_of_Variation, Multiple_Strain)
+
+cv_species
+
+```
+
+
+```{r}
+library(dplyr)
+
+cv_species_export <- cv_species %>%
+  arrange(Species) %>%
+  mutate(
+    Multiple_Strain = if_else(Multiple_Strain, "Yes", "No")
+  ) %>%
+  rename(
+    `Average Coefficient of variation (%)` = Coefficient_of_Variation,
+    `Multiple strain`              = Multiple_Strain
+  )
+
+cv_species_export
+write.csv(cv_species_export,
+          file = "CV_by_species.csv",
+          row.names = FALSE)
+
+```
+```{r}
+library(dplyr)
+library(knitr)
+library(kableExtra)
+
+## 1. STRAIN-LEVEL CV ------------------------------------------
+## CV for each strain, averaged across temperatures
+## (Species × strain_ID × Temperature -> CV -> average over Temperature)
+
+strain_cv <- final_week %>%
+  group_by(Species, strain_ID, Temperature) %>%
+  summarise(
+    mean_growth = mean(Growth, na.rm = TRUE),
+    sd_growth   = sd(Growth,   na.rm = TRUE),
+    CV_cell     = 100 * sd_growth / mean_growth,
+    .groups = "drop"
+  ) %>%
+  group_by(Species, strain_ID) %>%
+  summarise(
+    CV = mean(CV_cell, na.rm = TRUE),   # strain CV across temperatures
+    .groups = "drop"
+  )
+
+
+## 2. SPECIES-LEVEL AVERAGE CV (BLIND TO STRAIN ID) -------------
+## Treat species as a whole:
+## pool all strains, compute CV per Species × Temperature,
+## then average those CVs across temperatures.
+
+species_avg_cv <- final_week %>%
+  group_by(Species, Temperature) %>%
+  summarise(
+    mean_growth = mean(Growth, na.rm = TRUE),
+    sd_growth   = sd(Growth,   na.rm = TRUE),
+    CV_cell     = 100 * sd_growth / mean_growth,
+    .groups = "drop"
+  ) %>%
+  group_by(Species) %>%
+  summarise(
+    `Average CV` = mean(CV_cell, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+## 3. COMBINE INTO THE MULTICELL TABLE -------------------------
+
+cv_table <- strain_cv %>%
+  left_join(species_avg_cv, by = "Species") %>%
+  arrange(Species, strain_ID) %>%
+  mutate(
+    CV          = round(CV, 2),
+    `Average CV` = round(`Average CV`, 2)
+  ) %>%
+  rename(Strain = strain_ID) %>%
+  select(Species, Strain, CV, `Average CV`)
+
+cv_table
+
+
+## 4. PRETTY MULTICELL TABLE (Species spanning strains) --------
+## With italicized species names
+
+cv_table_ital <- cv_table %>%
+  mutate(Species = paste0("<i>", Species, "</i>"))
+
+cv_table_ital %>%
+  kable(
+    digits  = 2,
+    booktabs = TRUE,
+    escape = FALSE,             # allow <i>...</i> for italics
+    caption = "Strain-level and species-level coefficients of variation."
+  ) %>%
+  kable_styling(full_width = FALSE) %>%
+  collapse_rows(columns = 1)    # merges Species cells across strains
+
+write.csv(cv_table,
+          file = "CV_table_average_not_correct.csv",
+          row.names = FALSE)
+```
+
+
+
+
+
+
+```{r}
+library(dplyr)
+library(knitr)
+library(kableExtra)
+
+## ------------------------------------------------------------
+## 1. STRAIN-LEVEL CV
+##    CV per strain, averaged across temperatures
+## ------------------------------------------------------------
+
+strain_cv <- final_week %>%
+  group_by(Species, strain_ID, Temperature) %>%
+  summarise(
+    mean_growth = mean(Growth, na.rm = TRUE),
+    sd_growth   = sd(Growth,   na.rm = TRUE),
+    CV_cell     = 100 * sd_growth / mean_growth,
+    .groups = "drop"
+  ) %>%
+  group_by(Species, strain_ID) %>%
+  summarise(
+    CV = mean(CV_cell, na.rm = TRUE),   # strain CV across temperatures
+    .groups = "drop"
+  )
+
+## Quick check:
+## head(strain_cv)
+## str(strain_cv)
+
+
+## ------------------------------------------------------------
+## 2. SPECIES-ONLY CV (BLIND TO STRAIN AND TEMPERATURE)
+##    One CV per species using ALL Growth values for that species
+## ------------------------------------------------------------
+
+species_cv <- final_week %>%
+  group_by(Species) %>%
+  summarise(
+    mean_growth = mean(Growth, na.rm = TRUE),
+    sd_growth   = sd(Growth,   na.rm = TRUE),
+    Species_CV  = 100 * sd_growth / mean_growth,  # species-specific CV
+    .groups = "drop"
+  )
+
+## Quick check:
+## head(species_cv)
+## str(species_cv)
+
+
+## ------------------------------------------------------------
+## 3. COMBINE INTO FINAL TABLE: Species | Strain | CV | Average CV
+##    - CV         = strain-level CV
+##    - Average CV = species-only CV (not derived from CV)
+## ------------------------------------------------------------
+
+cv_table <- strain_cv %>%
+  left_join(species_cv, by = "Species") %>%
+  arrange(Species, strain_ID) %>%
+  mutate(
+    CV          = round(CV, 2),
+    `Average CV` = round(Species_CV, 2)
+  ) %>%
+  rename(Strain = strain_ID) %>%
+  select(Species, Strain, CV, `Average CV`)
+
+## Inspect this before making the pretty table:
+## print(cv_table)
+## str(cv_table)
+
+
+## ------------------------------------------------------------
+## 4. PRETTY MULTICELL TABLE
+##    - italicize Species
+##    - Species and Average CV cells span all strains for that species
+## ------------------------------------------------------------
+
+cv_table_ital <- cv_table %>%
+  mutate(Species = paste0("<i>", Species, "</i>"))
+
+tab <- cv_table_ital %>%
+  kable(
+    digits  = 2,
+    booktabs = TRUE,
+    escape = FALSE,   # allow <i>...</i> to render as italics
+    caption = "Strain-level CV and species-only CV for fungal growth."
+  ) %>%
+  kable_styling(full_width = FALSE)
+
+## Apply collapse_rows separately (more robust across versions)
+tab <- tab %>%
+  collapse_rows(columns = 1) %>%  # merge Species cells
+  collapse_rows(columns = 4)      # merge Average CV cells
+
+tab
+
+```
+
+
+

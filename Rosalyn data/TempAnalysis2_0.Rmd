@@ -1,0 +1,275 @@
+---
+title: "TempAnalysis2.0"
+author: "Sarif Morningstar"
+date: "2025-04-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+```
+
+Load library
+```{r}
+library(ggplot2)
+library(dplyr)
+library(viridis)
+library(tidyr)
+library(car)
+library(multcompView)
+library(agricolae)
+library(ggsignif)
+library(report)
+library(multcomp)
+library(growthcurver)
+library (gridExtra)
+library(lme4)
+library(emmeans)
+library(ggplot2)
+library(dplyr)
+library(PLS205)
+library(nlme)
+library(viridisLite)
+library(simr)
+```
+
+
+Load data
+
+```{r}
+raw <- read.csv("Rosalynn Tidy data.csv")
+names(raw)[1]<-"Temperature"
+str(raw)
+```
+
+Change to appropriate variable type
+
+```{r}
+raw$Temperature <- as.factor(raw$Temperature)
+raw$Species <- as.factor(raw$Species)
+raw$strain_ID <- as.factor(raw$strain_ID)
+raw$Week <- as.factor(raw$Week)
+raw$Plate <- as.factor(raw$Plate)
+raw$Growth <- as.numeric(raw$Growth)
+final_week <- raw %>% filter(Week == 5) ## for analysis 1a
+str(final_week)
+```
+Analysis 1: Interspecies Variation
+
+1a: Specific effect at different temp final week (goes in supplement)
+
+Fitting model for species level specific effect. Uneven strain level and replicate result in strain as random effect.
+```{r}
+model_species_specific <- lmer(
+  Growth ~ Temperature + Species:Temperature + (1 | strain_ID),
+  data = final_week
+)
+```
+
+Checking Normality and Homogeneity of variance visually
+```{r}
+pls205_diagnostics(model_species_specific)
+
+```
+
+Model Summary
+```{r}
+summary(model_species_specific)
+model_species_specific %>% 
+  joint_tests()
+```
+🔹 Temperature
+This tests whether temperature alone affects growth (ignoring species).
+
+Highly significant (F = 108.3, p < 0.0001) → temperature has a strong effect on growth.
+
+🔹 Temperature:Species (i.e., Specific Effects)
+This tests whether there are species differences within each temperature — your specific effects.
+
+Highly significant (F = 13.15, p = 0.0009) → at least some species differ significantly in growth within at least one temperature level.
+
+
+
+
+
+
+Differences in mean. Used Holm adjustment to prevent false negative because of biological reason. CI generated are from t distribution and should be looked at invidiually.
+```{r}
+model_species_specific %>% 
+  emmeans(specs = pairwise ~ Species | Temperature, 
+          adjust = "holm")
+```
+Visualize. While there is no significantly difference in fungal growth at each temp level, differences in mean indical real biological replication. Significant may be captured with more replication on the species level. 
+```{r}
+means_df <- as.data.frame(emmeans(model_species_specific, specs = ~ Species | Temperature))
+
+# Plot
+ggplot(means_df, aes(x = Species, y = emmean, color = Species)) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = lower.CL, ymax = upper.CL), width = 0.2) +
+  facet_wrap(~ Temperature) +
+  labs(
+    title = "Estimated Species Growth at Each Temperature",
+    y = "Estimated Colony Growth (cm²)",
+    x = "Species"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+2. Interaction effect: Does the effect of species depend on temperature?"
+(or equivalently: "Does temperature affect different species in different ways?")
+
+model
+```{r}
+model_species_interaction <- lmer(
+  Growth ~ Species * Temperature + Species:Temperature + (1 | strain_ID),
+  data = final_week
+)
+```
+
+Model Summary
+```{r}
+summary(model_species_interaction)
+model_species_interaction %>% 
+  joint_tests()
+```
+
+
+Looking at join test
+🔹 1. Main effect of species is not significant
+→ On average, species do not differ significantly across all temperatures without considering temperature.
+
+🔹 2. Main effect of temperature is highly significant
+→ Growth is very clearly affected by temperature regardless of species.
+
+🔹 3. Interaction is strongly significant
+→ The effect of temperature depends on species, i.e., some species respond more or less positively to increasing temperature.
+
+We found a strong interaction between species and temperature (F(8, 194) = 18.44, p < 0.0001), indicating that the growth response to temperature differs by species. Main effects of species were not significant when considered independently of temperature.
+
+
+
+Post hoc tukey
+```{r}
+model_species_interaction %>% 
+  emmeans(specs = pairwise ~ Species * Temperature, 
+          adjust = "tukey")
+
+```
+
+
+
+Visualize
+```{r}
+#the alpha of the shaded in the graph
+p.value <- c(0.0744,1.0000)
+a=0.002
+shade_color_viridis <- viridis::viridis(100)
+shade_color_inferno <- viridis::inferno(100)
+group_labels <- levels(interaction(final_week$Species, final_week$Temperature))
+# Initialize all labels as blank
+custom_labels <- rep("", length(group_labels))
+
+# Assuming 5 species per temperature, label middle species in each group
+# Adjust these indices if your group size or ordering changes
+custom_labels[3]  <- "15°C"
+custom_labels[8]  <- "20°C"
+custom_labels[13] <- "25°C"
+
+ggplot(data = final_week, aes(x = interaction(Species, Temperature), y = Growth, fill = Species)) + 
+  # Viridis-colored shaded regions
+  geom_rect(aes(xmin = 0, xmax = 5.5, ymin = -Inf, ymax = Inf), 
+            fill = shade_color_viridis[25], alpha = a, inherit.aes = FALSE) +
+  geom_rect(aes(xmin = 5.5, xmax = 10.56, ymin = -Inf, ymax = Inf), 
+            fill = shade_color_viridis[77], alpha = a, inherit.aes = FALSE) +
+  geom_rect(aes(xmin = 10.56, xmax = 16.5, ymin = -Inf, ymax = Inf), 
+            fill = shade_color_inferno[50], alpha = a, inherit.aes = FALSE) +
+  geom_boxplot(alpha =1, color = "black", size = 0.1, outlier.shape = NA) +
+  geom_jitter(color = "black", fill = "pink", shape = 21, width = 0.15, size = 1, alpha = 0.8) +
+  scale_fill_viridis_d(option = "inferno") +
+  geom_signif(
+  comparisons = list(
+    c("Laccaria bicolor.15", "Laccaria bicolor.20"),
+    c("Laccaria bicolor.15", "Laccaria bicolor.25")
+  ),
+  annotations = "ns",              # <-- manually declare "not significant"
+  map_signif_level = FALSE,  
+    step_increase = 0.1,
+    textsize = 4
+  ) +
+  theme_bw() +
+  labs(    title = "Interactive Effects of Fungal Species and Temperature on Growth",
+    y = "Growth (cm²)",
+    x = "Temperature (°C)") + 
+  theme(
+    axis.text.x = element_text(size = 12),  # style label if needed
+    axis.ticks.x = element_blank(),      # hide tick marks
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.minor.y = element_line(color = "gray70", linetype = "dashed", linewidth = .5),
+    panel.grid.major.y = element_line(color = "gray65", linetype = "solid"),
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 10)
+  ) + 
+  scale_x_discrete(labels = custom_labels)+ 
+  scale_y_continuous(
+  breaks = seq(0, 25, 2),         # Major gridlines every 1 unit
+  minor_breaks = seq(0, 25, 1) 
+    )
+
+  
+```
+
+Analysis 1b:
+Growth Rate of each species, building 3 model for comparison
+```{r}
+# Model A: All strains, fixed effect only
+model_strain_specific_A <- lm(
+  Growth ~ Temperature + strain_ID:Temperature,
+  data = final_week
+)
+
+# Model B: All strains, random intercept for Plate
+model_strain_specific_B <- lmer(
+  Growth ~ Temperature + strain_ID:Temperature + (1 | Plate),
+  data = final_week
+)
+
+# Model C: Only strains with multiple replicates
+# (Assumes 6 replicates per temperature × 3 temps = 18 obs for multi-strain species)
+# Identify species with more than 1 strain
+species_with_multiple_strains <- final_week %>%
+  group_by(Species) %>%
+  summarize(n_strains = n_distinct(strain_ID)) %>%
+  filter(n_strains > 1) %>%
+  pull(Species)
+
+# Filter final_week to only include strains from these species
+multi_strain_only <- final_week %>%
+  filter(Species %in% species_with_multiple_strains)
+
+# Build model with only strains from multi-strain species
+model_strain_specific_C <- lm(
+  Growth ~ Temperature + strain_ID:Temperature,
+  data = multi_strain_only
+)
+```
+
+```{r}
+pls205_diagnostics(model_strain_specific_A)
+pls205_diagnostics(model_strain_specific_B)
+pls205_diagnostics(model_strain_specific_C)
+```
+
+Suillus only
+```{r}
+suillus_data <- final_week %>%
+  filter(Species == "Suillus lakei")
+
+model_suillus_fixed <- lm(
+  Growth ~ Temperature + (strain_ID:Temperature),
+  data = suillus_data
+)
+
+pls205_diagnostics(model_suillus_fixed)
+```
+

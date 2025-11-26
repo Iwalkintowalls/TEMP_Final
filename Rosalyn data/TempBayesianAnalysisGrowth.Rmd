@@ -1,0 +1,940 @@
+---
+title: "TempAnalysis Bayesian"
+author: "Sarif Morningstar"
+date: "2025-05-23"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1. Libraries
+```{r load-libraries, echo=FALSE}
+library(ggplot2)
+library(dplyr)
+library(viridis)
+library(tidyr)
+library(car)
+library(multcompView)
+library(agricolae)
+library(ggsignif)
+library(report)
+library(multcomp)
+library(growthcurver)
+library(gridExtra)
+library(lme4)
+library(emmeans)
+library(PLS205)
+library(nlme)
+library(viridisLite)
+library(simr)
+library(bayesplot)
+library(brms)
+library(bayestestR)
+library(ggforce)
+```
+
+# 2. Data Import & Preparation
+```{r import-data}
+raw <- read.csv("Rosalynn Tidy data.csv")
+names(raw)[1] <- "Temperature"
+str(raw)
+```
+
+```{r}
+hist(raw$Growth)
+```
+
+
+```{r clean-data}
+raw$Temperature <- as.factor(raw$Temperature)
+raw$Species <- as.factor(raw$Species)
+raw$strain_ID <- as.factor(raw$strain_ID)
+raw$Week <- as.factor(raw$Week)
+raw$Plate <- as.factor(raw$Plate)
+raw$Growth <- as.numeric(raw$Growth)
+
+# Subset to final week only
+final_week <- raw %>% filter(Week == 5)
+str(final_week)
+```
+```{r}
+hist(final_week$Growth)
+```
+
+# 3. Exploratory Visualization
+
+### 3.1 Growth by Temperature and Species (Jittered Points)
+```{r plot-jitter-by-species}
+ggplot(final_week, aes(x = Temperature, y = Growth, color = Species)) +
+  geom_jitter(width = 0.2, size = 2, alpha = 0.7) +
+  theme_minimal() +
+  labs(
+    title = "Individual Growth at Final Week (Week 5) by Temperature and Species",
+    x = "Temperature (°C)",
+    y = "Growth (mm²)",
+    color = "Species"
+  ) +
+  scale_color_viridis_d()
+```
+
+### 3.2 Growth by Temperature and Species (Boxplot + Jitter)
+```{r plot-boxplot-jitter}
+ggplot(final_week, aes(x = Temperature, y = Growth, fill = Species)) +
+  geom_boxplot(position = position_dodge(0.8), alpha = 0.4, outlier.shape = NA) +
+  geom_jitter(aes(color = Species), position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8), size = 2, alpha = 0.9) +
+  geom_vline(xintercept = c(1.5, 2.5), linetype = "dashed", color = "gray60") +
+  theme_minimal() +
+  labs(
+    title = "Growth at Final Week (Week 5) by Temperature and Species",
+    x = "Temperature (°C)",
+    y = "Growth (mm²)",
+    fill = "Species",
+    color = "Species"
+  ) +
+  scale_fill_viridis_d() +
+  scale_color_viridis_d()
+```
+
+# 4. ANOVA Assumption Checks
+
+### 4.1 Visual Diagnostics
+```{r diagnostics-pls205}
+species_list <- unique(final_week$Species)
+for (sp in species_list) {
+  cat("\n\n### Species:", sp, "\n")
+  subset_data <- final_week %>% filter(Species == sp)
+  model <- lm(Growth ~ Temperature , data = subset_data)
+  pls205_diagnostics(model)
+}
+```
+
+### 4.2 Statistical Assumption Tests
+```{r assumption-tests}
+results <- data.frame(Species = character(), Shapiro_p = numeric(), Levene_p = numeric(), Pass = character(), stringsAsFactors = FALSE)
+for (sp in species_list) {
+  subset_data <- final_week %>% filter(Species == sp)
+  model <- lm(Growth ~ Temperature, data = subset_data)
+  shapiro_p <- shapiro.test(resid(model))$p.value
+  levene_p <- leveneTest(Growth ~ Temperature, data = subset_data)[1, "Pr(>F)"]
+  pass_flag <- ifelse(shapiro_p > 0.05 & levene_p > 0.05, "*", "")
+  results <- rbind(results, data.frame(Species = sp, Shapiro_p = round(shapiro_p, 4), Levene_p = round(levene_p, 4), Pass = pass_flag))
+}
+results
+```
+
+#Anova Model
+```{r}
+anova_growth_lm <-lm(Growth ~ Species*Temperature, data = final_week)
+anova_growth_lmer <- lmer(Growth ~ Species*Temperature + (1|strain_ID), data = final_week )
+```
+#lm model quality
+
+```{r}
+par(mfrow=c(1,2))
+plot(anova_growth_lm) # Residual vs Fitted
+qqnorm(resid(anova_growth_lm)); qqline(resid(anova_growth_lm))
+r.squaredGLMM(anova_growth_lm)
+
+qqnorm(resid(anova_growth_lm)); qqline(resid(anova_growth_lm))
+qqnorm(resid(full_model)); qqline(resid(full_model))
+```
+
+#lmermodel quality
+```{r}
+par(mfrow=c(1,2))
+plot(anova_growth) # Residual vs Fitted
+qqnorm(resid(anova_growth)); qqline(resid(anova_growth))
+r.squaredGLMM(anova_growth)
+```
+This chunk performs a **likelihood ratio test** between two nested mixed-effects models to formally test whether including a random intercept for `strain_ID` significantly improves model fit.
+
+
+```{r}
+library(lme4)
+library(caret)
+
+# 1. Split your data (80% train, 20% test)
+set.seed(123)
+trainIndex <- createDataPartition(final_week$Growth, p = 0.8, list = FALSE)
+train_data <- final_week[trainIndex, ]
+test_data <- final_week[-trainIndex, ]
+
+# 2. Fit the model on the training data
+overfit_test_model <- lmer(Growth ~ Species * Temperature + (1 | strain_ID), data = train_data)
+
+# 3. Predict on the test data
+test_predictions <- predict(overfit_test_model, newdata = test_data, allow.new.levels = TRUE)
+
+# 4. Evaluate performance on the test set
+mse_test <- mean((test_data$Growth - test_predictions)^2)
+rmse_test <- sqrt(mse_test)
+
+# 5. Optionally, evaluate performance on the training set too
+train_predictions <- predict(overfit_test_model, newdata = train_data)
+mse_train <- mean((train_data$Growth - train_predictions)^2)
+rmse_train <- sqrt(mse_train)
+
+# 6. Print comparison
+cat("RMSE (Train):", round(rmse_train, 3), "\n")
+cat("RMSE (Test):", round(rmse_test, 3), "\n")
+```
+
+```{r}
+final_week$resid_lmer <- resid(anova_growth)
+
+residual_summary_lmer <- final_week %>%
+  group_by(Species, Temperature) %>%
+  summarize(
+    mean_residual = mean(resid_lmer),
+    sd_residual = sd(resid_lmer),
+    min_residual = min(resid_lmer),
+    max_residual = max(resid_lmer),
+    .groups = "drop"
+  )
+
+ggplot(final_week, aes(x = Temperature, y = resid_lmer)) +
+  geom_boxplot() +
+  facet_wrap(~ Species) +
+  labs(
+    title = "ANOVA Model Residuals by Species and Temperature",
+    y = "Residual (Observed - Fitted)",
+    x = "Temperature"
+  )
+
+residual_summary_lmer
+
+```
+
+
+```{r}
+library(emmeans)
+
+# Compute estimated marginal means
+emm <- emmeans(anova_growth, ~ Temperature | Species)
+
+# Pairwise comparisons of Temperature within each Species
+contrast_results <- contrast(emm, method = "pairwise", adjust = "tukey")
+emm
+# Show results
+summary(contrast_results)
+
+```
+
+
+
+
+# 5. Final Week Growth Analysis by Species (Bayesian Only)
+---
+### Assumption Testing and Model Justification
+
+Prior to Bayesian modeling, normality and homogeneity of variance were assessed for each species using the Shapiro-Wilk test and Levene’s test, respectively. The results are summarized below:
+
+| Species                | Shapiro-Wilk p | Levene’s p | Passed Both? | Model Response                                |
+|------------------------|----------------|------------|--------------|-----------------------------------------------|
+| Suillus lakei          | < 0.0001       | 0.1020     | No           | Student’s t-likelihood used to address non-normal residuals. No strong heteroscedasticity. |
+| Rhizopogon Evadens     | 0.0289         | 0.1847     | No           | Student’s t-likelihood used to account for mild non-normality. |
+| Rhizopogon idahoensis  | 0.1944         | 0.0041     | No           | Gaussian model with heteroscedastic structure would be ideal; Student’s t-likelihood provides added robustness. |
+| Cenococcum geophilum   | 0.2984         | 0.0630     | Yes (*)      | Model assumptions satisfied. |
+| Laccaria bicolor       | 0.9437         | 0.6798     | Yes (*)      | Model assumptions satisfied. |
+
+Interpretation:  
+Although only *Cenococcum geophilum* and *Laccaria bicolor* met both assumptions, the Bayesian model—with its robust Student’s t-distribution—appropriately addresses the violations present in the other species. This supports the decision to use a unified modeling approach across all taxa.
+---
+
+## 5.1 Model Fitting
+```{r bayes-full-model,cache=TRUE, message=FALSE, warning=FALSE}
+full_model <- brm(
+  Growth ~ Species * Temperature + (1 | strain_ID),
+  data = final_week,
+  family = student(),
+  chains = 4,
+  iter = 4000,
+  cores = 8,
+  seed = 123,
+  save_all_pars = TRUE,
+  control = list(adapt_delta = 0.95)
+)
+```
+
+#testing prior
+```{r bayes-full-model,cache=TRUE, message=FALSE, warning=FALSE}
+full_model_prior <- brm(
+  formula = bf(Growth ~ Species * Temperature + (1 | strain_ID),
+               sigma ~ Species * Temperature),
+  data = final_week,
+  family = student(),
+  chains = 4,
+  iter = 4000,
+  cores = 8,
+  seed = 123,
+  save_all_pars = TRUE,
+  control = list(adapt_delta = 0.95)
+)
+```
+
+#gaussian adjusted sigma
+```{r}
+full_growth_gaussian <- brm(
+  formula = bf(Growth ~ Species * Temperature + (1 | strain_ID),
+               sigma ~ Species * Temperature),
+  data = final_week,
+  family = gaussian(),
+  chains = 4, iter = 4000, cores = 8,
+  control = list(adapt_delta = 0.99,
+                 max_treedepth = 15),
+  seed = 123
+)
+
+```
+```{r}
+full_growth_gaussian
+```
+
+
+## 5.2 Model Summary
+```{r model-summary}
+summary(full_model)
+```
+---
+
+#bayesian model quality
+```{r}
+library(bayesplot)
+library(loo)
+library(shinystan)
+# Generate posterior predictive samples
+pp_data <- posterior_predict(full_model, ndraws = 10)
+
+# Ensure your observed data matches what the model used
+# Example assumes df_growth_clean is your dataset
+y_obs <- final_week$Growth
+
+
+#no prior
+summary(pp_data)
+hist(pp_data[1, ], breaks = 50)
+pp_check(full_model)
+waic(full_model)
+posterior_summary(full_model, variable = "nu")
+
+Growth_loo <- brms::loo(full_model)
+Growth_loo
+
+# Generate posterior predictive samples
+pp_data_prior <- posterior_predict(full_model_prior, ndraws = 10)
+
+# Ensure your observed data matches what the model used
+# Example assumes df_growth_clean is your dataset
+y_obs <- final_week$Growth
+
+
+#sigma adjusted
+summary(pp_data_prior)
+hist(pp_data_prior[1, ], breaks = 50)
+pp_check(full_model_prior)
+waic(full_model_prior)
+posterior_summary(full_model_prior, variable = "nu")
+
+Growth_loo_prior <- brms::loo(full_model)
+Growth_loo_prior
+
+
+#gaussian + sigma adjusted
+# Generate posterior predictive samples
+pp_data_gauss <- posterior_predict(full_growth_gaussian, ndraws = 10)
+
+#sigma adjusted
+summary(pp_data_gauss)
+hist(pp_data_gauss[1, ], breaks = 50)
+pp_check(full_growth_gaussian)
+posterior_summary(full_growth_gaussian)
+
+Growth_loo_prior <- brms::loo(full_model)
+Growth_loo_prior
+```
+
+```{r}
+resid_data <- residuals(full_model, summary = FALSE)
+resid_mean <- colMeans(resid_data)
+final_week$resid_mean <- resid_mean
+
+library(ggplot2)
+
+residual_summary <- final_week %>%
+  group_by(Species, Temperature) %>%
+  summarize(
+    mean_residual = mean(resid_mean),
+    sd_residual = sd(resid_mean),
+    min_residual = min(resid_mean),
+    max_residual = max(resid_mean),
+    .groups = "drop"
+  )
+
+ggplot(final_week, aes(x = Temperature, y = resid_mean)) +
+  geom_boxplot() +
+  facet_wrap(~ Species) +
+  labs(
+    title = "Posterior Mean Residuals by Species and Temperature",
+    y = "Residual (Observed - Fitted)",
+    x = "Temperature"
+  )
+residual_summary
+
+
+```
+
+```{r}
+# Renaming with "growth" for clarity
+growth_full_model <- full_model
+growth_full_model_prior <- full_model_prior
+
+# Compute LOO for both
+loo_growth_full <- brms::loo(growth_full_model)
+loo_growth_full_prior <- brms::loo(growth_full_model_prior)
+
+# Compute LOO
+loo_full_growth_gaussian <- brms::loo(full_growth_gaussian)
+
+
+# Compute WAIC
+waic_full_growth_gaussian <- waic(full_growth_gaussian)
+
+
+
+# Compare
+brms::loo_compare(loo_growth_full, loo_growth_full_prior)
+
+
+
+
+waic_growth_full <- waic(growth_full_model)
+waic_growth_prior <- waic(growth_full_model_prior)
+
+print(loo_growth_full)
+print(loo_growth_full_prior)
+loo_growth_full
+loo_growth_full_prior
+
+waic_growth_full
+waic_growth_prior
+brms::loo_compare(waic_growth_full, waic_growth_prior)
+
+brms::loo_compare(loo_growth_full_prior, loo_full_growth_gaussian)
+brms::loo_compare(waic_growth_prior, waic_full_growth_gaussian)
+
+loo_growth_full_prior
+loo_full_growth_gaussian
+
+waic_growth_prior
+waic_full_growth_gaussian
+
+```
+
+```{r}
+# Load required packages
+library(brms)
+library(ggplot2)
+library(dplyr)
+
+# 1. Extract residuals (posterior mean for each observation)
+resid_matrix <- residuals(full_model, summary = FALSE)
+resid_mean <- apply(resid_matrix, 2, mean)
+
+# 2. Extract fitted values (posterior mean)
+fitted_vals <- fitted(full_model, summary = TRUE)[, "Estimate"]
+
+# 3. Create a dataframe
+resid_df <- full_model$data %>%
+  mutate(Fitted = fitted_vals,
+         Residual = resid_mean)
+
+# 4. Plot Residuals vs Fitted
+ggplot(resid_df, aes(x = Fitted, y = Residual)) +
+  geom_point(alpha = 0.7) +
+  geom_hline(yintercept = 0, color = "red") +
+  labs(title = "Residuals vs Fitted", x = "Fitted Values", y = "Residuals") +
+  theme_minimal()
+
+# 5. Histogram of residuals
+ggplot(resid_df, aes(x = Residual)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  labs(title = "Histogram of Residuals") +
+  theme_minimal()
+
+# 6. Q-Q plot of residuals
+qqnorm(resid_mean, main = "Q-Q Plot of Residuals")
+qqline(resid_mean, col = "red")
+
+# 7. Optional: Check normality by group
+resid_df %>%
+  group_by(Species, Temperature) %>%
+  summarise(
+    mean_resid = mean(Residual),
+    sd_resid = sd(Residual),
+    shapiro_p = shapiro.test(Residual)$p.value,
+    .groups = "drop"
+  ) -> residual_stats
+
+print(residual_stats)
+
+
+```
+
+```{r}
+# Load required libraries
+library(brms)
+library(lme4)
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+
+# Ensure your data is assigned
+data_used <- final_week
+
+### --- BAYESIAN MODEL RESIDUALS --- ###
+# 1. Extract residuals and fitted values from Bayesian model
+resid_bayes <- residuals(full_model, summary = FALSE)
+resid_bayes_mean <- apply(resid_bayes, 2, mean)
+fitted_bayes <- fitted(full_model)[, "Estimate"]
+
+# 2. Add to data
+df_bayes <- data_used %>%
+  mutate(Fitted = fitted_bayes,
+         Residual = resid_bayes_mean,
+         Model = "Bayesian")
+
+### --- LMER MODEL RESIDUALS --- ###
+# 1. Fit and residuals
+fitted_lmer <- predict(anova_growth)
+resid_lmer <- resid(anova_growth)
+
+# 2. Add to data
+df_lmer <- data_used %>%
+  mutate(Fitted = fitted_lmer,
+         Residual = resid_lmer,
+         Model = "Frequentist")
+
+### --- COMBINE DATA --- ###
+resid_df <- bind_rows(df_bayes, df_lmer)
+
+### --- PLOTS --- ###
+
+# 1. Residuals vs Fitted
+p1 <- ggplot(resid_df, aes(x = Fitted, y = Residual)) +
+  geom_point(alpha = 0.6) +
+  geom_hline(yintercept = 0, color = "red") +
+  facet_wrap(~Model) +
+  labs(title = "Residuals vs Fitted", x = "Fitted Values", y = "Residuals") +
+  theme_minimal()
+
+# 2. Histogram of Residuals
+p2 <- ggplot(resid_df, aes(x = Residual, fill = Model)) +
+  geom_histogram(bins = 30, color = "white", alpha = 0.6, position = "identity") +
+  facet_wrap(~Model) +
+  labs(title = "Histogram of Residuals") +
+  theme_minimal()
+
+# 3. Q-Q Plots
+qq_bayes <- ggplot(data.frame(sample = resid_bayes_mean), aes(sample = sample)) +
+  stat_qq() + stat_qq_line(color = "red") +
+  labs(title = "Q-Q Plot: Bayesian", x = "Theoretical Quantiles", y = "Sample Quantiles") +
+  theme_minimal()
+
+qq_lmer <- ggplot(data.frame(sample = resid_lmer), aes(sample = sample)) +
+  stat_qq() + stat_qq_line(color = "red") +
+  labs(title = "Q-Q Plot: Frequentist", x = "Theoretical Quantiles", y = "Sample Quantiles") +
+  theme_minimal()
+
+### --- DISPLAY ALL --- ###
+(p1 / p2) 
+(qq_bayes / qq_lmer)
+# Load required libraries
+library(brms)
+library(lme4)
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+
+# Ensure your data is assigned
+data_used <- final_week
+
+### --- BAYESIAN MODEL RESIDUALS --- ###
+resid_bayes <- residuals(full_model, summary = FALSE)
+resid_bayes_mean <- apply(resid_bayes, 2, mean)
+fitted_bayes <- fitted(full_model)[, "Estimate"]
+
+df_bayes <- data_used %>%
+  mutate(Fitted = fitted_bayes,
+         Residual = resid_bayes_mean,
+         Model = "Bayesian")
+
+### --- LMER MODEL RESIDUALS --- ###
+fitted_lmer <- predict(anova_growth)
+resid_lmer <- resid(anova_growth)
+
+df_lmer <- data_used %>%
+  mutate(Fitted = fitted_lmer,
+         Residual = resid_lmer,
+         Model = "Frequentist")
+
+### --- COMBINE DATA --- ###
+resid_df <- bind_rows(df_bayes, df_lmer)
+
+# Set common y-axis limits for Q-Q plot
+all_resid <- c(resid_bayes_mean, resid_lmer)
+qq_ylim <- range(all_resid)
+
+### --- PLOTS --- ###
+
+# 1. Residuals vs Fitted
+p1 <- ggplot(resid_df, aes(x = Fitted, y = Residual)) +
+  geom_point(alpha = 0.6) +
+  geom_hline(yintercept = 0, color = "red") +
+  facet_wrap(~Model) +
+  labs(title = "Residuals vs Fitted", x = "Fitted Values", y = "Residuals") +
+  theme_minimal()
+
+# 2. Histogram of Residuals
+p2 <- ggplot(resid_df, aes(x = Residual, fill = Model)) +
+  geom_histogram(bins = 30, color = "white", alpha = 0.6, position = "identity") +
+  facet_wrap(~Model) +
+  labs(title = "Histogram of Residuals") +
+  theme_minimal()
+
+# 3. Q-Q Plots with fixed y-axis
+qq_bayes <- ggplot(data.frame(sample = resid_bayes_mean), aes(sample = sample)) +
+  stat_qq() + stat_qq_line(color = "red") +
+  ylim(qq_ylim) +
+  labs(title = "Q-Q Plot: Bayesian", x = "Theoretical Quantiles", y = "Sample Quantiles") +
+  theme_minimal()
+
+qq_lmer <- ggplot(data.frame(sample = resid_lmer), aes(sample = sample)) +
+  stat_qq() + stat_qq_line(color = "red") +
+  ylim(qq_ylim) +
+  labs(title = "Q-Q Plot: Frequentist", x = "Theoretical Quantiles", y = "Sample Quantiles") +
+  theme_minimal()
+
+### --- DISPLAY ALL --- ###
+(p1 / p2) 
+(qq_bayes | qq_lmer)
+
+
+```
+
+
+
+### Bayesian Model Diagnostic Interpretation
+
+This model fits a Bayesian hierarchical linear regression using a Student’s t-distribution for the response variable (`Growth`) with fixed effects for `Species`, `Temperature`, and their interaction, and a random intercept for `strain_ID`.
+
+Key observations:
+
+1. **Convergence Diagnostics**:  
+   All Rhat values are 1.00, indicating that all four MCMC chains have converged.  
+   Effective sample sizes (Bulk_ESS and Tail_ESS) exceed 4000 for all parameters, suggesting stable and well-sampled posterior distributions.
+
+2. **Distributional Assumptions**:  
+   The Student’s t-distribution was used to account for potential deviations from normality.  
+   The estimated degrees of freedom parameter (`nu ≈ 5.2`) indicates moderate heavy-tailed behavior, supporting the appropriateness of the t-distribution over a Gaussian likelihood.
+
+3. **Random Effects Structure**:  
+   The model includes a group-level intercept for `strain_ID`, with an estimated standard deviation of 3.09 (95% CI: [1.82, 5.46]).  
+   This suggests meaningful between-strain variability in baseline growth, justifying the inclusion of random effects.
+
+4. **Fixed Effects and Interaction Terms**:  
+   Estimates for species, temperature, and their interactions are accompanied by 95% highest posterior density (HPD) intervals.  
+   Several contrasts, particularly interactions involving *Laccaria bicolor*, *Rhizopogon evadens*, and *Cenococcum geophilum*, have HPD intervals that exclude zero, indicating credible species-specific temperature responses.  
+   These intervals provide direct probabilistic statements about parameter uncertainty, in contrast to confidence intervals derived from frequentist approaches.
+
+**Conclusion**:  
+This model meets the criteria for convergence, stability, appropriate error structure, and interpretability of group-level effects. It is suitable for inferring species-specific responses to temperature in the context of fungal growth at Week 5, accounting for both fixed and hierarchical variation.
+---
+
+#Bayesian Evluation
+
+```{r}
+bayes_R2(full_model_prior)
+full_model<-full_model_prior
+```
+
+
+## 5.3 Posterior Estimated Marginal Means
+```{r posterior-summary-emmeans, message=FALSE}
+full_emm <- emmeans(full_model, ~ Species | Temperature)
+
+full_emm_df <-as.data.frame(full_emm)
+full_emm_df
+```
+---
+### Interpreting Posterior Marginal Means (emmeans) and HPD Intervals
+
+The `emmeans()` output from the Bayesian model provides **posterior estimated marginal means** for each species × temperature combination. These are model-derived estimates of average growth that incorporate:
+- All available data,
+- The model structure (e.g., species × temperature interactions, strain-level variation),
+- And uncertainty from the posterior distribution.
+
+Each mean is accompanied by a **95% Highest Posterior Density (HPD) interval**. This HPD interval represents the range of values that contains the **most credible 95%** of the posterior distribution for the group mean.
+
+**Interpretation of non-contrast emmeans and HPD intervals:**
+- The **posterior mean** is the central tendency (often the median) of the predicted group mean growth, given the model and data.
+- The **95% HPD interval** means that there is a 95% probability that the true group mean lies within this interval, assuming the model is correct.
+- This interpretation is **probabilistic**, in contrast to the frequentist confidence interval which is tied to hypothetical repeated sampling.
+
+**Example:**
+> For *Rhizopogon idahoensis* at 25°C, the estimated marginal mean growth is 12.59 mm², with a 95% HPD interval of [9.04, 16.58].  
+> This means that, according to the model, there is a 95% chance that the true mean growth at this condition lies within this range.
+
+These posterior means are useful for:
+- Comparing species’ average performance at a given temperature,
+- Visualizing species-specific thermal response curves,
+- And identifying potential optima or performance thresholds.
+
+---
+
+## 5.4 Pairwise Temperature Contrasts by Species
+```{r pairwise-temperature-within-species, message=FALSE}
+pairwise_species <- emmeans(full_model, pairwise ~ Temperature | Species)
+pairwise_species$contrasts
+```
+
+## 5.5 Contrast Significance Table (Full)
+```{r contrast-significance-table, echo=TRUE}
+contrast_df <- as.data.frame(pairwise_species$contrasts) %>%
+  mutate(Significant = ifelse(lower.HPD > 0 | upper.HPD < 0, "Yes", "No")) %>%
+  rename(Contrast = contrast, Estimate = estimate, Lower_95 = lower.HPD, Upper_95 = upper.HPD)
+contrast_df
+```
+---
+### Interpreting Posterior Contrasts and HPD Intervals
+
+The pairwise contrasts computed by `emmeans()` from a Bayesian model represent **posterior distributions of the difference in mean growth** between two temperature conditions *within the same species*.
+
+Each contrast includes:
+- A **point estimate** (typically the posterior median) of the difference in means,
+- And a **95% Highest Posterior Density (HPD) interval**, which defines the most probable 95% of the posterior distribution for that difference.
+
+**Interpretation of HPD intervals in contrasts:**
+- If the **95% HPD interval excludes 0**, the contrast is considered **statistically credible** at the 95% level.
+- This implies that, according to the posterior distribution, there is at least a 95% probability that there is a true difference in growth between the two temperature conditions.
+
+**Why must the interval not include 0?**  
+Zero represents “no difference” between groups.  
+- If 0 lies within the HPD interval, then it is a **plausible value** for the true difference.
+- In that case, we cannot credibly conclude that a difference exists.
+- Conversely, if **all 95% of the most probable values lie above or below 0**, then it is **unlikely** the true difference is 0, and we can infer a credible difference exists.
+
+**Example:**
+> For *Cenococcum geophilum*, the contrast between 15°C and 25°C has an estimated difference of −6.99 mm² with a 95% HPD interval of [−8.29, −5.70].  
+> Because the interval does not include zero, we interpret this as a **statistically credible difference**—growth at 25°C is credibly higher than at 15°C.
+
+This approach enables rigorous comparisons of temperature effects **within species**, supporting conclusions about thermal sensitivity or ecological niche preference.
+
+---
+## 5.6 Simplified Contrast Table
+```{r simplified-contrast-table, echo=TRUE}
+simplified_contrast_df <- contrast_df %>%
+  dplyr::select(Species, Contrast, Estimate, Significant) %>%
+  mutate(Estimate = round(Estimate, 2))
+simplified_contrast_df
+```
+
+## 5.7 Final Figure 1 with Posterior Means and Significant Contrasts
+
+Figure 1. Week 5 fungal growth across temperature treatments, shown by species.
+Each panel shows one fungal species. Colored jittered points represent raw individual growth measurements from replicate plates; boxplots summarize the distribution per temperature (15°C = blue, 20°C = orange, 25°C = red).
+Black points indicate posterior mean growth estimates for each species × temperature combination, derived from a hierarchical Bayesian model (brms).
+Bracketed annotations indicate statistically credible pairwise temperature contrasts, where the 95% highest posterior density (HPD) interval excludes 0. Symbols “+” or “−” denote the direction of mean change with increasing temperature.
+Asterisk (*) indicates species represented by a single strain, while others include multiple strains modeled with random intercepts.
+
+```{r plot-bayesian-significance-final, message=FALSE, warning=FALSE}
+library(ggplot2)
+library(dplyr)
+library(ggsignif)
+
+#simplified table data for manual annotation of significant differences in mean.
+simplified_contrast_df
+
+# Extract posterior marginal means
+posterior_means <- as.data.frame(emmeans(full_model, ~ Species * Temperature))
+posterior_means$Temperature <- as.numeric(as.character(posterior_means$Temperature))
+
+
+# Ensure numeric x-axis for plotting
+final_week$Temp_num <- as.numeric(as.character(final_week$Temperature))
+
+final_week_signif_plot <- final_week
+final_week_signif_plot <- final_week_signif_plot %>%
+  rename("Temperature (°C)" = Temperature)
+
+
+# Add Temperature 14 and 26 as padding rows for each species
+pad_temps <- c(11,12,13, 14, 26, 27,28,29)
+
+# Create the padding rows
+padding_rows <- expand.grid(
+  Species = unique(final_week_signif_plot$Species),
+  Temp_num = pad_temps
+) %>%
+  mutate(
+    `Temperature (°C)` = as.character(Temp_num),
+    Week = NA,
+    emmean = NA,
+    lower.HPD = NA,
+    upper.HPD = NA
+  ) %>%
+  dplyr::select(Week, Species, `Temperature (°C)`, emmean, lower.HPD, upper.HPD, Temp_num)
+
+# Create the padding rows for posterior legend
+padding_post_legend<- expand.grid(
+  Species = unique(final_week_signif_plot$Species),
+  Temp_num = pad_temps
+) %>%
+  mutate(
+    `Temperature (°C)` = as.character(Temp_num),
+    Week = NA,
+    emmean = NA,
+    lower.HPD = NA,
+    upper.HPD = NA
+  ) %>%
+  dplyr::select(Week, Species, `Temperature (°C)`, emmean, lower.HPD, upper.HPD, Temp_num)
+
+padding_post_legend <- padding_post_legend %>%
+  filter(Temp_num == "26")
+# Bind to original dataframe
+final_week_signif_padded <- bind_rows(final_week_signif_plot, padding_rows) %>%
+  arrange(Species, Temp_num)
+
+# Facet labels
+species_labels <- c(
+  "Cenococcum geophilum"   = "C. geophilum*",
+  "Laccaria bicolor"       = "L. bicolor*",
+  "Rhizopogon Evadens"     = "R. evadens",
+  "Suillus lakei"          = "S. lakei",
+  "Rhizopogon idahoensis"  = "R. idahoensis"
+)
+
+# Color palette
+temp_colors <- c("15" = "#91bfdb", "20" = "#fdae61", "25" = "#d7191c", "26" = "black")
+temp2 <- c( "26" = "black")
+
+# Define exact coordinates for significant contrasts (from emmeans)
+signif_df <- tibble::tribble(
+  ~Species,                    ~xmin, ~xmax, ~y_position, ~annotations,
+  "Cenococcum geophilum",       15.0,   20.0,   09.2,       "+4.95",  # 15 vs 20
+  "Cenococcum geophilum",       15.0,   25.0,   13.5,       "+6.99",  # 15 vs 25
+  "Cenococcum geophilum",       20.0,   25.0,   12.5,       "+2.05",  # 20 vs 25
+
+  "Laccaria bicolor",          15.0,   20.0,   19.2,       "+2.89",  # 15 vs 20
+  "Laccaria bicolor",          20.0,   25.0,   20.0,       "-2.93",  # 20 vs 25
+
+  "Rhizopogon Evadens",        15.0,   20.0,   7.8,       "+1.82",   # 15 vs 20
+  "Rhizopogon Evadens",        15.0,   25.0,   8.6,       "+2.43",   # 15 vs 25
+
+  "Rhizopogon idahoensis",     15.0,  20.0,   14.0,       "+3.34",  # 15 vs 20
+  "Rhizopogon idahoensis",     15.0,  25.0,   19.0,       "+6.51",  # 15 vs 25
+  "Rhizopogon idahoensis",     20.0,  25.0,   17.8,       "+3.18",  # 20 vs 25
+
+  "Suillus lakei",            15.0,  20.0,   17.3,       "+3.85",  # 15 vs 20
+  "Suillus lakei",            15.0,  25.0,   19.1,       "+2.50",  # 15 vs 25
+  "Suillus lakei",            20.0,  25.0,   18.0,       "-1.35"   # 20 vs 25
+)
+
+
+posterior_m <- tibble::tribble(
+  ~Species,                    ~Temperature   ,  ~y_position, ~label,
+  "Cenococcum geophilum",       15.0,      2,       "mu[post]:3.49",  # 15 vs 20
+
+  "Laccaria bicolor",          15.0,       12.2,       "mu[post]:14.76",  # 15 vs 20
+
+  "Rhizopogon Evadens",        15.0,       0.6,       "mu[post]:4.32",   # 15 vs 20
+
+
+  "Rhizopogon idahoensis",     15.0,      4.2,       "mu[post]:6.06",  # 15 vs 20
+
+
+  "Suillus lakei",            15.0,       -0.3,       "mu[post]:5.06",  # 15 vs 20
+
+)
+
+
+
+
+# Final plot
+ggplot(final_week_signif_padded, aes(x = Temp_num, y = Growth, fill = `Temperature (°C)`)) +
+  geom_boxplot(aes(group = interaction(Species, Temp_num)),
+               outlier.shape = NA, alpha = 0.5, width = 3.5, color = "black",
+               position = position_dodge2(width= 0.5, preserve = "total")) +
+  geom_jitter(aes(color = `Temperature (°C)`, show.legend = FALSE),
+              width = 0.7, size = 2, alpha = 0.9) +
+  geom_point(
+    data = posterior_means,
+    aes(x = Temperature, y = emmean),
+    shape = 21,
+    size = 2,
+    fill = "black",
+    inherit.aes = FALSE
+  )+
+  geom_point(
+    data = padding_post_legend,
+    aes(x = Temp_num, y = as.numeric(emmean)),
+    shape = 21,
+    size = 2,
+    color = "black",
+    inherit.aes = FALSE
+  )+
+  geom_signif(
+    data = signif_df,
+    aes(xmin = xmin, xmax = xmax, annotations = annotations, y_position = y_position),
+    manual = TRUE,
+    inherit.aes = FALSE,
+    textsize = 2,
+    tip_length = 0.01
+  ) +
+  geom_label(
+    data = posterior_m,
+    aes(x = Temperature, y = y_position, label = label),
+    inherit.aes = FALSE,
+    size = 2,
+    parse = TRUE
+  )+
+  facet_wrap(~ Species, nrow = 1, labeller = labeller(Species = species_labels)) +
+  scale_fill_manual(values = c("15" = "#91bfdb", "20" = "#fdae61", "25" = "#d7191c", "26" = "black"), 
+                    limits =c("15","20","25")
+                    #breaks = c("26"), 
+                    #labels= c("26")
+                    ) +
+  scale_color_manual(values = temp_colors, 
+                     breaks = c("26"),
+                     label = c(expression(mu[post])),
+                     name = "Legend",
+        
+                     ) +
+  scale_x_continuous(
+    breaks = c(1, 2, 3),
+    labels = c("15", "20", "25")
+  ) +
+  labs(
+    title = "Week 5 Growth by Temperature Within Species",
+    y = "Growth (mm²)",
+    x = ""
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid = element_blank(),
+    strip.background = element_rect(fill = "gray85", color = NA),
+    strip.text = element_text(face = "italic", size = 10),
+    axis.text.x = element_text(angle = 0, hjust = 0.5)
+  )+
+  theme(
+    panel.grid.major.y = element_line(color = "gray80"),  # turn on horizontal grid
+    panel.grid.major.x = element_blank(),                 # turn off vertical grid
+    panel.grid.minor = element_blank()                    # turn off all minor grids
+  )
+full_emm_df %>% 
+  mutate(emmean = round(emmean, 2))
+```
+
